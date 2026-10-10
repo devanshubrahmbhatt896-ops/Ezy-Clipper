@@ -20,9 +20,16 @@ function Stop-PortProcess([int]$port, [string]$name) {
                 if ($procId -gt 0) {
                     $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
                     if ($proc) {
-                        Write-Host "Stopping $name (PID: $procId, Name: $($proc.ProcessName))..." -ForegroundColor Yellow
-                        Stop-Process -Id $procId -Force
-                        Write-Host "[OK] Stopped $name on port $port." -ForegroundColor Green
+                        # Protect unrelated processes: only terminate Clipper AI processes (python, node, uvicorn) unless -Force is specified
+                        $allowedNames = @('python', 'node', 'uvicorn')
+                        if ($proc.ProcessName.ToLower() -in $allowedNames -or $Force) {
+                            Write-Host "Stopping $name (PID: $procId, Name: $($proc.ProcessName))..." -ForegroundColor Yellow
+                            Stop-Process -Id $procId -Force
+                            Write-Host "[OK] Stopped $name on port $port." -ForegroundColor Green
+                        } else {
+                            Write-Host "[WARN] Process listening on port $port is '$($proc.ProcessName)' (PID: $procId), not recognized as a Clipper AI process (python/node). Skipping termination to protect unrelated software." -ForegroundColor Yellow
+                            Write-Host "       If you wish to terminate it anyway, run .\stop-clipper.ps1 -Force" -ForegroundColor Gray
+                        }
                     }
                 }
             }
