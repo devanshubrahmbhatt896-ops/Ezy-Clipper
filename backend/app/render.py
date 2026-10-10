@@ -1,0 +1,401 @@
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from app.captions import generate_clip_captions
+from app.config import settings
+from app.media import probe_video
+from app.storage import get_job
+
+logger = logging.getLogger("clipper.render")
+
+# Per-(job_id, candidate_id) lock table to prevent concurrent duplicate renders
+_clip_locks: Dict[Tuple[str, str], threading.Lock] = {}
+_clip_locks_guard = threading.Lock()
+
+
+def get_clip_lock(job_id: str, candidate_id: str) -> threading.Lock:
+    """Retrieve or create a re-entrant lock specific to a candidate render task."""
+    with _clip_locks_guard:
+        key = (job_id, candidate_id)
+        if key not in _clip_locks:
+            _clip_locks[key] = threading.Lock()
+        return _clip_locks[key]
+
+
+class RenderError(Exception):
+    def __init__(self, code: str, message: str, action: Optional[str] = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.action = action
+
+
+def get_target_dimensions(aspect_ratio: str) -> Tuple[int, int]:
+    """Return standard (width, height) pixel dimensions for supported aspect ratios."""
+    if aspect_ratio == "1:1":
+        return 720, 720
+    elif aspect_ratio == "16:9":
+        return 1280, 720
+    elif aspect_ratio == "9:16":
+        return 720, 1280
+    else:
+        raise RenderError(
+            "INVALID_ASPECT_RATIO",
+            f"Unsupported aspect ratio '{aspect_ratio}'. Must be one of: {sorted(settings.ALLOWED_ASPECT_RATIOS)}",
+            "Choose 9:16 (vertical), 1:1 (square), or 16:9 (landscape).",
+        )
+
+
+def build_scale_crop_filter(target_w: int, target_h: int) -> str:
+    """
+    Build deterministic scale-to-fill and center-crop video filter.
+    Preserves aspect ratio without distortion/stretching across landscape and portrait sources.
+    """
+    # If source aspect ratio 'a' > target ratio (W/H), scale height to H, width automatically >= W.
+    # If source aspect ratio 'a' <= target ratio, scale width to W, height automatically >= H.
+    return (
+        f"scale=w='if(gt(a,{target_w}/{target_h}),-2,{target_w})':"
+        f"h='if(gt(a,{target_w}/{target_h}),{target_h},-2)',"
+        f"crop={target_w}:{target_h}"
+    )
+
+
+def load_candidate_data(job_id: str, candidate_id: str) -> Dict[str, Any]:
+    """Load candidate clip entry from the job's candidates.json."""
+    job_dir = settings.JOBS_DIR / job_id
+    candidates_path = job_dir / "candidates.json"
+
+    if not candidates_path.exists():
+        raise RenderError(
+            "CANDIDATES_NOT_FOUND",
+            f"Candidate list for job '{job_id}' could not be found.",
+            "Ensure the job has completed speech transcription and candidate selection.",
+        )
+
+    try:
+        with open(candidates_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        raise RenderError(
+            "CANDIDATES_READ_ERROR",
+            f"Failed to read candidates file: {exc}",
+            "Re-run candidate selection or check filesystem permissions.",
+        )
+
+    candidates = data.get("candidates", [])
+    for cand in candidates:
+        if cand.get("candidate_id") == candidate_id:
+            return cand
+
+    raise RenderError(
+        "CANDIDATE_NOT_FOUND",
+        f"Candidate '{candidate_id}' not found in job '{job_id}'.",
+        "Verify the candidate ID from the candidates list.",
+    )
+
+
+def load_transcript_segments(job_id: str) -> list:
+    """Load transcript segments from transcript.json if available."""
+    transcript_path = settings.JOBS_DIR / job_id / "transcript.json"
+    if not transcript_path.exists():
+        return []
+
+    try:
+        with open(transcript_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data.get("segments", [])
+    except Exception:
+        return []
+
+
+def find_source_video_path(job_id: str) -> Path:
+    """Locate the validated source video file in the job's source workspace."""
+    source_dir = settings.JOBS_DIR / job_id / "source"
+    if not source_dir.exists():
+        raise RenderError(
+            "SOURCE_NOT_FOUND",
+            f"Source media directory for job '{job_id}' does not exist.",
+            "The upload may have been removed or never initialized.",
+        )
+
+    media_files = [
+        f for f in source_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in settings.ALLOWED_EXTENSIONS
+    ]
+
+    if not media_files:
+        raise RenderError(
+            "SOURCE_FILE_NOT_FOUND",
+            f"No source video file found in workspace for job '{job_id}'.",
+            "Please upload the video file again.",
+        )
+
+    return media_files[0].resolve()
+
+
+def render_candidate_clip(
+    job_id: str,
+    candidate_id: str,
+    aspect_ratio: Optional[str] = None,
+    caption_style: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    On-demand render of a candidate clip into an optimized, web-playable MP4.
+    Reuses existing completed render when settings match.
+    Enforces thread locking to prevent concurrent redundant renders.
+    """
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_cand_id = "".join(c for c in candidate_id if c.isalnum() or c in ("_", "-"))
+
+    job_record = get_job(clean_job_id)
+    if not job_record:
+        raise RenderError(
+            "JOB_NOT_FOUND",
+            f"Job '{job_id}' does not exist.",
+            "Verify the job ID or submit a new upload.",
+        )
+
+    # Acquire lock for this specific job candidate
+    lock = get_clip_lock(clean_job_id, clean_cand_id)
+    with lock:
+        # Load candidate details
+        cand_data = load_candidate_data(clean_job_id, clean_cand_id)
+
+        target_ratio = (
+            aspect_ratio
+            or cand_data.get("aspect_ratio")
+            or job_record.get("aspect_ratio")
+            or "9:16"
+        )
+        if target_ratio not in settings.ALLOWED_ASPECT_RATIOS:
+            raise RenderError(
+                "INVALID_ASPECT_RATIO",
+                f"Unsupported aspect ratio '{target_ratio}'.",
+                f"Must be one of: {sorted(settings.ALLOWED_ASPECT_RATIOS)}",
+            )
+
+        target_style = (
+            caption_style
+            or job_record.get("caption_style")
+            or "clean"
+        )
+        if target_style not in settings.ALLOWED_CAPTION_STYLES:
+            target_style = "clean"
+
+        clip_dir = settings.JOBS_DIR / clean_job_id / "clips" / clean_cand_id
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        final_mp4 = clip_dir / "clip.mp4"
+        meta_json = clip_dir / "clip.json"
+
+        # Check existing cached render
+        if final_mp4.exists() and meta_json.exists() and final_mp4.stat().st_size > 0:
+            try:
+                with open(meta_json, "r", encoding="utf-8") as f:
+                    cached_meta = json.load(f)
+                if (
+                    cached_meta.get("aspect_ratio") == target_ratio
+                    and cached_meta.get("caption_style") == target_style
+                    and cached_meta.get("file_size_bytes") == final_mp4.stat().st_size
+                ):
+                    return {
+                        "job_id": clean_job_id,
+                        "candidate_id": clean_cand_id,
+                        "file_path": final_mp4,
+                        "metadata": cached_meta,
+                        "cached": True,
+                    }
+            except Exception:
+                pass  # Fall through to re-render if metadata is corrupt
+
+        # Find and validate source video
+        source_path = find_source_video_path(clean_job_id)
+
+        # Validate candidate timestamps
+        start_sec = float(cand_data.get("start_seconds", 0.0))
+        end_sec = float(cand_data.get("end_seconds", 0.0))
+        duration_sec = end_sec - start_sec
+
+        if start_sec < 0.0 or end_sec <= start_sec or duration_sec < 0.5:
+            raise RenderError(
+                "INVALID_CANDIDATE_TIMESTAMPS",
+                f"Invalid candidate timestamps: start={start_sec}s, end={end_sec}s.",
+                "Candidate window must be positive with duration >= 0.5 seconds.",
+            )
+
+        # Check duration against probed source duration if available
+        meta = job_record.get("metadata") or {}
+        source_duration = float(meta.get("duration_seconds", 0.0))
+        if source_duration > 0 and start_sec >= source_duration:
+            raise RenderError(
+                "TIMESTAMP_OUT_OF_BOUNDS",
+                f"Candidate start time ({start_sec}s) exceeds source video duration ({source_duration}s).",
+                "Cannot render beyond source video bounds.",
+            )
+
+        has_audio = bool(meta.get("has_audio", False))
+
+        # Generate subtitles if requested
+        segments = load_transcript_segments(clean_job_id)
+        caption_info = generate_clip_captions(
+            segments=segments,
+            clip_start=start_sec,
+            clip_end=end_sec,
+            output_dir=clip_dir,
+            aspect_ratio=target_ratio,
+            style=target_style,
+        )
+
+        target_w, target_h = get_target_dimensions(target_ratio)
+        scale_crop = build_scale_crop_filter(target_w, target_h)
+
+        # Build video filter chain
+        if caption_info.get("has_captions") and caption_info.get("ass_path"):
+            # Using relative filename inside clip_dir avoids drive letter colons and backslash escaping
+            ass_filename = Path(caption_info["ass_path"]).name
+            vf_filter = f"{scale_crop},subtitles={ass_filename}"
+        else:
+            vf_filter = scale_crop
+
+        # Locate ffmpeg
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RenderError(
+                "DEPENDENCY_MISSING",
+                "FFmpeg executable not found in PATH.",
+                "Ensure FFmpeg is installed and accessible.",
+            )
+
+        temp_mp4 = clip_dir / f"clip_temp_{os.getpid()}_{int(time.time())}.mp4"
+
+        # Build safe FFmpeg arguments
+        # Using accurate input seeking (-ss before -i and -t for clip duration)
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-ss", f"{start_sec:.3f}",
+            "-i", str(source_path),
+            "-t", f"{duration_sec:.3f}",
+            "-vf", vf_filter,
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+        ]
+
+        if has_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "44100"])
+        else:
+            cmd.extend(["-an"])
+
+        cmd.extend(["-movflags", "+faststart", str(temp_mp4.resolve())])
+
+        # Timeout calculation: allow 5x real-time or minimum 60s
+        render_timeout = max(60, int(duration_sec * 5) + 30)
+
+        try:
+            logger.info("Starting FFmpeg render for job %s candidate %s", clean_job_id, clean_cand_id)
+            result = subprocess.run(
+                cmd,
+                cwd=str(clip_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=render_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            if temp_mp4.exists():
+                try:
+                    temp_mp4.unlink()
+                except OSError:
+                    pass
+            raise RenderError(
+                "RENDER_TIMEOUT",
+                f"Video rendering exceeded timeout limit ({render_timeout}s).",
+                "Try selecting a shorter clip duration.",
+            )
+        except Exception as exc:
+            if temp_mp4.exists():
+                try:
+                    temp_mp4.unlink()
+                except OSError:
+                    pass
+            raise RenderError(
+                "EXECUTION_ERROR",
+                f"Failed to execute FFmpeg render: {exc}",
+                "Check system resources and permissions.",
+            )
+
+        if result.returncode != 0:
+            if temp_mp4.exists():
+                try:
+                    temp_mp4.unlink()
+                except OSError:
+                    pass
+            stderr_preview = result.stderr.strip()
+            # Strip potential user paths from error message for security
+            clean_err = re.sub(r"[A-Za-z]:\\[\w\\\.\-]+", "[internal_path]", stderr_preview)
+            last_lines = "\n".join(clean_err.splitlines()[-4:]) if clean_err else "Non-zero exit code"
+            logger.error("FFmpeg render failed for job %s: %s", clean_job_id, last_lines)
+            raise RenderError(
+                "RENDER_FAILED",
+                f"FFmpeg rendering failed: {last_lines}",
+                "Check video format compatibility and retry.",
+            )
+
+        # Atomic publish
+        if not temp_mp4.exists() or temp_mp4.stat().st_size == 0:
+            raise RenderError(
+                "RENDER_EMPTY_OUTPUT",
+                "FFmpeg completed without generating a valid video file.",
+                "Please retry rendering.",
+            )
+
+        os.replace(temp_mp4, final_mp4)
+
+        # Write clip metadata
+        clip_meta = {
+            "job_id": clean_job_id,
+            "candidate_id": clean_cand_id,
+            "start_seconds": start_sec,
+            "end_seconds": end_sec,
+            "duration_seconds": duration_sec,
+            "aspect_ratio": target_ratio,
+            "dimensions": {"width": target_w, "height": target_h},
+            "caption_style": target_style,
+            "has_captions": caption_info.get("has_captions", False),
+            "caption_segment_count": caption_info.get("segment_count", 0),
+            "has_audio": has_audio,
+            "file_size_bytes": final_mp4.stat().st_size,
+            "rendered_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        # Atomically write metadata
+        meta_tmp = meta_json.with_name(f"{meta_json.name}.tmp_{os.getpid()}")
+        try:
+            with open(meta_tmp, "w", encoding="utf-8") as f:
+                json.dump(clip_meta, f, indent=2)
+            os.replace(meta_tmp, meta_json)
+        finally:
+            if meta_tmp.exists():
+                try:
+                    meta_tmp.unlink()
+                except OSError:
+                    pass
+
+        return {
+            "job_id": clean_job_id,
+            "candidate_id": clean_cand_id,
+            "file_path": final_mp4,
+            "metadata": clip_meta,
+            "cached": False,
+        }
