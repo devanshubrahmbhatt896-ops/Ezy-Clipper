@@ -4,11 +4,24 @@ import {
   uploadVideoJob,
   importVideoFromUrl,
   fetchJobStatus,
+  cancelJob,
   fetchTranscript,
   fetchCandidates,
   getClipStreamUrl,
   getClipDownloadUrl,
+  getClipThumbnailUrl,
   inspectYouTubeUrl,
+  fetchHardwareInfo,
+  fetchProjects,
+  createProject,
+  updateProject,
+  deleteProject,
+  openStorageFolder,
+  fetchThumbnailStatus,
+  setCustomThumbnail,
+  uploadCustomThumbnail,
+  resetClipThumbnail,
+  regenerateClipThumbnail,
 } from './lib/api';
 import './App.css';
 
@@ -19,20 +32,32 @@ const RATIOS = [
   { id: '16:9', label: 'Wide 16:9', desc: 'Landscape TV', icon: 'crop_16_9' },
 ];
 const CAPTION_STYLES = ['Clean', 'Bold', 'Minimal', 'None'];
+const CLIP_PRESETS = [3, 5, 10, 15, 20];
+const HARDWARE_MODES = [
+  { id: 'auto', label: 'Auto (Best)' },
+  { id: 'gpu', label: 'GPU (CUDA)' },
+  { id: 'cpu', label: 'CPU (Safe)' },
+];
 const ALLOWED_EXTS = ['.mp4', '.mov', '.webm', '.mkv'];
 const MAX_UPLOAD_SIZE_BYTES = 1000 * 1024 * 1024; // 1000 MB
 
-// Stitch Asset URLs
-const STITCH_LOGO_URL = 'https://lh3.googleusercontent.com/aida-public/AB6AXuCnqbsBdSzpLft3YEtWt7xFgZc_ilR-tdRVNZZyvhu8aNUoA0FF9mWBWJjhFABYIXTY3Z40EOqzj-qTxrWP24AbvOYWz9oNSzhs2Qit50hDHcOIiviiSecWfI9wokEuLa8WsybZrcTxEnSszjRA1-xTB-nm2NlQnM2BhY19wN255UJMvwsqNckSvW52m1ceDbyNjyOiEaOCr31dyNythmpv9Ul1T-HdP2seqMqRPre_lZxoN0gN-dOcFQ';
-const STITCH_STAGE_POSTER_URL = 'https://lh3.googleusercontent.com/aida-public/AB6AXuD6Gu6i9fKUGm2Jj-8wX5EQBik-AuQVf99eGbJM0GbfdJxnjH7luDAiT1IopsdhWDLkeEEnvtSbd4DyYOHHZyzHe7ZAKmuOF4wcypDgOfu1Bybn3cpbOpovXkjw1r-a3rjNl_9HekazzUfgK1eLczqL8UR6epzvFhKIYPCXEyh40rN-3ATxaCAJBKaBNmE37loiG9wsYHjJLYtfr0gOG2mcUPWK9j4QLAXlp-SSS0nAeMG9v02jjOsHlA';
-const CLIP_POSTERS = [
-  'https://lh3.googleusercontent.com/aida-public/AB6AXuApbwPKVsUNuJRJ2jAWsGso1P7r6HS4hUWAzuBkbDnVacTGncirzf66v39UjRCecFixHTeeUY-ZoXbjp_m0mvhf7hGYAnQXpLW8m_Ifu1DpCkPk--e71dbtK4VENX4Kz0GcZ05XeEVB7qvo9EYijDfUDdCL07B7KeOC1plq2sBGqZJa02ZdrYLZc7-6hQZOlQZmlLroySFxD5b2rpVUgv2OodqZQj7Y3RjdVKowFsMpEWldjRQHAT_6Ew',
-  'https://lh3.googleusercontent.com/aida-public/AB6AXuD2f90GDn6C5wI2CUZl0gVFoNaIw7eXkpXxQpYx6Yj9lBw53rs_aFu8cX2y30gBFOa41PYSp8ZtWFENdCfQkw0x2UUhBIZEBx-DNx16fEg10vMVTl-zFbeGCzzCnwFQSKmnzqIOVnFQNcnAJO8PgjJMGXHEJquLD80ZRfIxxAcrx7_EdaQqAMGnwTje3wF8dcJmgFe_OnTSAI3BNdDjbDzEcO4_TRsrJlOQKd_L5FwpUR3jcNSp4SCEWw',
-  'https://lh3.googleusercontent.com/aida-public/AB6AXuDb3TPkpwFgDn9EG28osIXN3pLn2u3digUBcRGHBU-EilysnIThOSrtMtw_8El1UZBrQPXnKf4tHQxMFWx80JeOnFdXxYtC-LIHDASZEjZH_gopf66IWBvDCoQk20SOSKBxneNXbrfIa3KRy3XHOz8OhptlXmO8h8DibWyiJYHha-TwAAovNgfLO0NRnWQRjk-2EkRe9cVjEB7Z3Gsnnb1EqQXYcV7KYB5yJFK79jyvDdkrkox9rUwMpg',
+const PIPELINE_STAGES = [
+  { key: 'downloading', step: 1, label: 'Ingestion', detail: 'Downloading / importing media' },
+  { key: 'validating', step: 2, label: 'Probing', detail: 'FFprobe container validation' },
+  { key: 'transcribing', step: 3, label: 'Transcription', detail: 'faster-whisper time-aligned tokens' },
+  { key: 'selecting', step: 4, label: 'Highlights', detail: 'Scoring viral cadence & deduplication' },
+  { key: 'rendering', step: 5, label: 'Rendering', detail: 'FFmpeg crop, captions & export' },
+  { key: 'generating_thumbnails', step: 6, label: 'Thumbnails', detail: 'Representative keyframe extraction' },
+  { key: 'finalizing', step: 7, label: 'Finalizing', detail: 'Project asset persistence & sync' },
 ];
 
+const STITCH_LOGO_URL = 'https://lh3.googleusercontent.com/aida-public/AB6AXuCnqbsBdSzpLft3YEtWt7xFgZc_ilR-tdRVNZZyvhu8aNUoA0FF9mWBWJjhFABYIXTY3Z40EOqzj-qTxrWP24AbvOYWz9oNSzhs2Qit50hDHcOIiviiSecWfI9wokEuLa8WsybZrcTxEnSszjRA1-xTB-nm2NlQnM2BhY19wN255UJMvwsqNckSvW52m1ceDbyNjyOiEaOCr31dyNythmpv9Ul1T-HdP2seqMqRPre_lZxoN0gN-dOcFQ';
+const NEUTRAL_THUMBNAIL_PLACEHOLDER =
+  "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='400' height='711' viewBox='0 0 400 711' fill='%230f172a'><rect width='100%' height='100%' fill='%23131722'/><rect x='10' y='10' width='380' height='691' rx='16' fill='%231b2030' stroke='%232a324b' stroke-width='2'/><circle cx='200' cy='320' r='48' fill='%23262f48'/><path d='M188 296 L224 320 L188 344 Z' fill='%2364748b'/><text x='200' y='405' fill='%2394a3b8' font-family='sans-serif' font-size='14' font-weight='600' text-anchor='middle'>Keyframe Frame</text><text x='200' y='430' fill='%2364748b' font-family='sans-serif' font-size='12' text-anchor='middle'>Extracting Real Video Frame...</text></svg>";
+
+
 function formatBytes(bytes) {
-  if (bytes === 0) return '0 Bytes';
+  if (!bytes || bytes === 0) return '0 Bytes';
   const k = 1024;
   const sizes = ['Bytes', 'KB', 'MB', 'GB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
@@ -95,11 +120,23 @@ function isUnsupportedPlatformUrl(url) {
   }
 }
 
+function getStageStepIndex(status) {
+  if (status === 'downloading' || status === 'queued') return 1;
+  if (status === 'validating') return 2;
+  if (status === 'transcribing') return 3;
+  if (status === 'selecting') return 4;
+  if (status === 'rendering') return 5;
+  if (status === 'generating_thumbnails') return 6;
+  if (status === 'finalizing') return 7;
+  if (status === 'completed') return 8;
+  return 0;
+}
+
 function App() {
   // Navigation tabs
   const [activeTab, setActiveTab] = useState('new'); // 'new' | 'projects' | 'settings'
 
-  // Settings
+  // Settings & Configuration
   const [selectedDuration, setSelectedDuration] = useState(30);
   const [selectedRatio, setSelectedRatio] = useState('9:16');
   const [selectedCaptionStyle, setSelectedCaptionStyle] = useState('clean');
@@ -107,36 +144,174 @@ function App() {
   const [sourceType, setSourceType] = useState('upload'); // 'upload' | 'url'
   const [urlInput, setUrlInput] = useState('');
 
-  // Source URL state classifications
+  // Feature 1: User-Selectable Clip Count
+  const [targetClipCount, setTargetClipCount] = useState(3);
+  const [isCustomClipCount, setIsCustomClipCount] = useState(false);
+  const [customClipCountInput, setCustomClipCountInput] = useState('3');
+
+  // Feature 6: Hardware Preference
+  const [hardwarePreference, setHardwarePreference] = useState('auto');
+  const [hardwareInfo, setHardwareInfo] = useState(null);
+
+  // Feature 5, 8, 9: Project-First Workflow & Project Management
+  const [projects, setProjects] = useState([]);
+  const [activeProject, setActiveProject] = useState(null);
+  const [showSelectProjectModal, setShowSelectProjectModal] = useState(false);
+  const [showNewProjectModal, setShowNewProjectModal] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectHardware, setNewProjectHardware] = useState('auto');
+  const [showRenameModal, setShowRenameModal] = useState(false);
+  const [projectToRename, setProjectToRename] = useState(null);
+  const [renameInput, setRenameInput] = useState('');
+  const [showEditSettingsModal, setShowEditSettingsModal] = useState(false);
+  const [projectToEdit, setProjectToEdit] = useState(null);
+  const [editProjectName, setEditProjectName] = useState('');
+  const [editProjectHardware, setEditProjectHardware] = useState('auto');
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [projectToDelete, setProjectToDelete] = useState(null);
+
+  // Source URL classifications
   const isYt = isYouTubeUrl(urlInput);
   const isUnsupported = isUnsupportedPlatformUrl(urlInput);
 
-  // YouTube Inspection (Phase 9 & Source States)
+  // YouTube Inspection
   const [ytMeta, setYtMeta] = useState(null);
   const [ytLoading, setYtLoading] = useState(false);
   const [ytError, setYtError] = useState(null);
 
-  const performYtInspect = useCallback(async (urlToInspect) => {
-    const trimmed = (urlToInspect || '').trim();
-    if (!trimmed || !isYouTubeUrl(trimmed)) {
-      setYtMeta(null);
-      setYtError(null);
-      setYtLoading(false);
-      return;
-    }
+  // File selection
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [, setIsDragging] = useState(false);
+  const [clientError, setClientError] = useState(null);
+  const fileInputRef = useRef(null);
 
-    setYtLoading(true);
-    setYtError(null);
-    try {
-      const meta = await inspectYouTubeUrl({ url: trimmed });
-      setYtMeta(meta);
-      setYtLoading(false);
-    } catch (err) {
-      setYtError(err.message || 'Could not inspect YouTube URL');
-      setYtLoading(false);
+  // Processing lifecycle & Telemetry
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [activeJobId, setActiveJobId] = useState(null);
+  const [jobStatus, setJobStatus] = useState(null);
+  const [jobError, setJobError] = useState(null);
+
+  // Feature 3: Job Cancellation
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [showCancelConfirmModal, setShowCancelConfirmModal] = useState(false);
+
+  // Elapsed Timer
+  const [elapsedTimer, setElapsedTimer] = useState(0);
+  const elapsedTimerRef = useRef(null);
+
+  // Results
+  const [transcriptData, setTranscriptData] = useState(null);
+  const [candidatesData, setCandidatesData] = useState(null);
+  const [selectedDurationFilter, setSelectedDurationFilter] = useState('all');
+
+  // Preview Modal
+  const [previewModalClip, setPreviewModalClip] = useState(null);
+  const [previewVideoLoading, setPreviewVideoLoading] = useState(false);
+  const [previewVideoError, setPreviewVideoError] = useState(null);
+  const [modalRatio, setModalRatio] = useState('9:16');
+
+  // Phase 22: Custom Thumbnail Editor & Explorer States
+  const [thumbnailModalClip, setThumbnailModalClip] = useState(null);
+  const [thumbnailTimestamp, setThumbnailTimestamp] = useState(0);
+  const [thumbnailVersion, setThumbnailVersion] = useState({});
+  const [thumbnailActionLoading, setThumbnailActionLoading] = useState(false);
+  const [thumbnailActionSuccess, setThumbnailActionSuccess] = useState(null);
+  const [thumbnailActionError, setThumbnailActionError] = useState(null);
+  const [thumbnailStatus, setThumbnailStatus] = useState(null);
+  const [explorerToast, setExplorerToast] = useState(null);
+  const [explorerError, setExplorerError] = useState(null);
+  const thumbVideoRef = useRef(null);
+
+  // Health
+  const [healthLoading, setHealthLoading] = useState(true);
+  const [healthStatus, setHealthStatus] = useState(null);
+  const [healthError, setHealthError] = useState(null);
+
+  // Switch Active Project
+  const selectProject = useCallback((proj) => {
+    setActiveProject(proj);
+    if (proj) {
+      localStorage.setItem('clipper_active_project_id', proj.project_id);
+      if (proj.hardware_preference) {
+        setHardwarePreference(proj.hardware_preference);
+      }
+    } else {
+      localStorage.removeItem('clipper_active_project_id');
     }
   }, []);
 
+  // Refresh Projects Helper
+  const refreshProjects = useCallback(async () => {
+    try {
+      const resp = await fetchProjects();
+      const list = Array.isArray(resp) ? resp : (resp?.projects || []);
+      setProjects(list);
+      return list;
+    } catch (err) {
+      console.error('Failed to refresh projects:', err);
+      throw err;
+    }
+  }, []);
+
+  // Refresh Hardware Info
+  const refreshHardware = useCallback(async () => {
+    const info = await fetchHardwareInfo();
+    if (info.ok && info.data) {
+      setHardwareInfo(info.data);
+    }
+  }, []);
+
+  // System Health
+  const checkHealth = useCallback(async () => {
+    setHealthLoading(true);
+    const result = await fetchHealth();
+    if (result.connected && result.data) {
+      setHealthStatus(result.data);
+      setHealthError(null);
+    } else {
+      setHealthStatus(null);
+      setHealthError(result.error || 'Backend unreachable');
+    }
+    setHealthLoading(false);
+    refreshHardware();
+  }, [refreshHardware]);
+
+  // Initial Load: Health, Hardware & Projects
+  useEffect(() => {
+    let active = true;
+    checkHealth();
+    refreshHardware();
+
+    fetchProjects()
+      .then((pList) => {
+        if (!active) return;
+        const safeList = Array.isArray(pList) ? pList : (pList?.projects || []);
+        setProjects(safeList);
+        const savedProjectId = localStorage.getItem('clipper_active_project_id');
+        const matched = savedProjectId ? safeList.find((p) => p.project_id === savedProjectId) : null;
+        if (matched) {
+          selectProject(matched);
+        } else if (safeList.length > 0) {
+          selectProject(safeList[0]);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        console.error('Initial load of projects failed:', err);
+        setClientError({
+          code: err.code || 'PROJECTS_LOAD_FAILED',
+          message: err.message || 'Failed to load projects.',
+          action: 'Ensure the Clipper AI backend is running on 127.0.0.1:8000.',
+        });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [checkHealth, refreshHardware, selectProject]);
+
+  // Inspect YouTube URL on debounced input
   useEffect(() => {
     const trimmed = (urlInput || '').trim();
     const isTargetYt = isYouTubeUrl(trimmed);
@@ -174,70 +349,44 @@ function App() {
     };
   }, [urlInput]);
 
-  // File selection
-  const [selectedFile, setSelectedFile] = useState(null);
-  const [, setIsDragging] = useState(false);
-  const [clientError, setClientError] = useState(null);
-  const fileInputRef = useRef(null);
-
-  // Processing lifecycle
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
-  const [activeJobId, setActiveJobId] = useState(null);
-  const [jobStatus, setJobStatus] = useState(null);
-  const [jobError, setJobError] = useState(null);
-
-  // Results
-  const [transcriptData, setTranscriptData] = useState(null);
-  const [candidatesData, setCandidatesData] = useState(null);
-  const [selectedDurationFilter, setSelectedDurationFilter] = useState('all');
-
-  // Preview Modal
-  const [previewModalClip, setPreviewModalClip] = useState(null);
-  const [previewVideoLoading, setPreviewVideoLoading] = useState(false);
-  const [previewVideoError, setPreviewVideoError] = useState(null);
-  const [modalRatio, setModalRatio] = useState('9:16');
-
-  // Health
-  const [healthLoading, setHealthLoading] = useState(true);
-  const [healthStatus, setHealthStatus] = useState(null);
-  const [healthError, setHealthError] = useState(null);
-
-  const checkHealth = useCallback(async () => {
-    setHealthLoading(true);
-    const result = await fetchHealth();
-    if (result.connected && result.data) {
-      setHealthStatus(result.data);
-      setHealthError(null);
-    } else {
-      setHealthStatus(null);
-      setHealthError(result.error || 'Backend unreachable');
-    }
-    setHealthLoading(false);
-  }, []);
-
+  // Elapsed Timer Effect
   useEffect(() => {
-    let active = true;
-    fetchHealth().then((result) => {
-      if (!active) return;
-      if (result.connected && result.data) {
-        setHealthStatus(result.data);
-        setHealthError(null);
-      } else {
-        setHealthStatus(null);
-        setHealthError(result.error || 'Backend unreachable');
+    const isJobActive =
+      activeJobId &&
+      jobStatus?.status &&
+      jobStatus.status !== 'completed' &&
+      jobStatus.status !== 'failed' &&
+      jobStatus.status !== 'cancelled';
+
+    if (isJobActive) {
+      if (!elapsedTimerRef.current) {
+        elapsedTimerRef.current = setInterval(() => {
+          setElapsedTimer((prev) => prev + 1);
+        }, 1000);
       }
-      setHealthLoading(false);
-    });
+    } else {
+      if (elapsedTimerRef.current) {
+        clearInterval(elapsedTimerRef.current);
+        elapsedTimerRef.current = null;
+      }
+    }
 
     return () => {
-      active = false;
+      if (elapsedTimerRef.current) {
+        clearInterval(elapsedTimerRef.current);
+        elapsedTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [activeJobId, jobStatus?.status]);
 
   // Job Polling
   useEffect(() => {
-    if (!activeJobId || jobStatus?.status === 'completed' || jobStatus?.status === 'failed') {
+    if (
+      !activeJobId ||
+      jobStatus?.status === 'completed' ||
+      jobStatus?.status === 'failed' ||
+      jobStatus?.status === 'cancelled'
+    ) {
       return;
     }
 
@@ -248,15 +397,25 @@ function App() {
 
       if (resp.ok && resp.data) {
         setJobStatus(resp.data);
+        if (resp.data.elapsed_seconds != null) {
+          setElapsedTimer(Math.round(resp.data.elapsed_seconds));
+        }
+
         if (resp.data.status === 'completed') {
+          setIsCancelling(false);
           const [tResp, cResp] = await Promise.all([
             fetchTranscript(activeJobId),
             fetchCandidates(activeJobId),
           ]);
           if (tResp.ok && tResp.data) setTranscriptData(tResp.data);
           if (cResp.ok && cResp.data) setCandidatesData(cResp.data);
+          refreshProjects();
         } else if (resp.data.status === 'failed') {
+          setIsCancelling(false);
           setJobError(resp.data.error || { message: resp.data.message || 'Processing failed' });
+        } else if (resp.data.status === 'cancelled') {
+          setIsCancelling(false);
+          refreshProjects();
         }
       } else if (resp.error) {
         setJobError(resp.error);
@@ -267,8 +426,9 @@ function App() {
       isPolling = false;
       clearInterval(intervalId);
     };
-  }, [activeJobId, jobStatus?.status]);
+  }, [activeJobId, jobStatus?.status, refreshProjects]);
 
+  // File Validation
   const validateAndSetFile = (file) => {
     setClientError(null);
     setJobError(null);
@@ -329,7 +489,30 @@ function App() {
     if (file) validateAndSetFile(file);
   };
 
-  const handleUploadAndInspect = async () => {
+  // Feature 1: Clip Count Selection Helper
+  const handleClipCountPreset = (preset) => {
+    setIsCustomClipCount(false);
+    setTargetClipCount(preset);
+    setCustomClipCountInput(String(preset));
+  };
+
+  const handleCustomClipCountChange = (e) => {
+    const valStr = e.target.value;
+    setCustomClipCountInput(valStr);
+    const parsed = parseInt(valStr, 10);
+    if (!isNaN(parsed) && parsed >= 1 && parsed <= 30) {
+      setTargetClipCount(parsed);
+      setClientError(null);
+    } else if (!isNaN(parsed) && (parsed < 1 || parsed > 30)) {
+      setClientError({
+        code: 'INVALID_CLIP_COUNT',
+        message: 'Clip count must be between 1 and 30 clips per job.',
+      });
+    }
+  };
+
+  // Job Submission Execution
+  const executeUploadJob = async (proj) => {
     if (!selectedFile || isUploading) return;
 
     setIsUploading(true);
@@ -339,6 +522,7 @@ function App() {
     setCandidatesData(null);
     setJobError(null);
     setClientError(null);
+    setElapsedTimer(0);
 
     try {
       const ytContext = isYt && ytMeta?.title
@@ -354,6 +538,9 @@ function App() {
         aspectRatio: selectedRatio,
         captionStyle: selectedCaptionStyle,
         instructions: combinedInstructions,
+        projectId: proj.project_id,
+        targetClipCount: targetClipCount,
+        hardwarePreference: hardwarePreference,
         onProgress: (percent) => setUploadProgress(percent),
       });
 
@@ -370,7 +557,7 @@ function App() {
     }
   };
 
-  const handleUrlImportAndInspect = async () => {
+  const executeUrlJob = async (proj) => {
     if (!urlInput.trim() || isUploading) return;
 
     const trimmedUrl = urlInput.trim();
@@ -383,17 +570,7 @@ function App() {
       return;
     }
 
-    if (isYouTubeUrl(trimmedUrl)) {
-      if (selectedFile) {
-        handleUploadAndInspect();
-        return;
-      }
-      // If no local file selected, proceed to automatic YouTube media ingestion
-    } else if (isUnsupportedPlatformUrl(trimmedUrl)) {
-      if (selectedFile) {
-        handleUploadAndInspect();
-        return;
-      }
+    if (isUnsupportedPlatformUrl(trimmedUrl) && !isYouTubeUrl(trimmedUrl)) {
       setClientError({
         code: 'UNSUPPORTED_PLATFORM',
         message:
@@ -410,6 +587,7 @@ function App() {
     setCandidatesData(null);
     setJobError(null);
     setClientError(null);
+    setElapsedTimer(0);
 
     try {
       const resp = await importVideoFromUrl({
@@ -418,6 +596,9 @@ function App() {
         aspectRatio: selectedRatio,
         captionStyle: selectedCaptionStyle,
         instructions,
+        projectId: proj.project_id,
+        targetClipCount: targetClipCount,
+        hardwarePreference: hardwarePreference,
       });
 
       setActiveJobId(resp.job_id);
@@ -432,23 +613,63 @@ function App() {
     }
   };
 
+  // Feature 9: Require Project Before Clipping
   const handleProcessClick = () => {
+    let proj = activeProject;
+    if (!proj) {
+      if (Array.isArray(projects) && projects.length > 0) {
+        proj = projects[0];
+        selectProject(proj);
+      } else {
+        setShowSelectProjectModal(true);
+        return;
+      }
+    }
+
     if (sourceType === 'upload') {
-      handleUploadAndInspect();
+      executeUploadJob(proj);
     } else if (isYouTubeUrl(urlInput)) {
       if (selectedFile) {
-        handleUploadAndInspect();
+        executeUploadJob(proj);
       } else {
-        handleUrlImportAndInspect();
+        executeUrlJob(proj);
       }
     } else if (isUnsupportedPlatformUrl(urlInput)) {
       if (selectedFile) {
-        handleUploadAndInspect();
+        executeUploadJob(proj);
       } else {
         fileInputRef.current?.click();
       }
     } else {
-      handleUrlImportAndInspect();
+      executeUrlJob(proj);
+    }
+  };
+
+  // Feature 3: Job Cancellation
+  const handleRequestCancel = () => {
+    setShowCancelConfirmModal(true);
+  };
+
+  const handleConfirmCancel = async () => {
+    setShowCancelConfirmModal(false);
+    if (!activeJobId) return;
+
+    setIsCancelling(true);
+    try {
+      const res = await cancelJob(activeJobId);
+      if (!res.ok) {
+        setJobError({
+          code: res.error?.code || 'CANCEL_FAILED',
+          message: res.error?.message || 'Could not cancel job.',
+        });
+        setIsCancelling(false);
+      }
+    } catch (err) {
+      setJobError({
+        code: 'NETWORK_ERROR',
+        message: err.message || 'Network error while attempting cancellation.',
+      });
+      setIsCancelling(false);
     }
   };
 
@@ -463,12 +684,270 @@ function App() {
     setCandidatesData(null);
     setSelectedDurationFilter('all');
     setIsUploading(false);
+    setIsCancelling(false);
     setUploadProgress(0);
+    setElapsedTimer(0);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
   };
 
+  // Project Management Actions (Feature 5)
+  const handleCreateProjectSubmit = async (e) => {
+    e?.preventDefault();
+    const cleanName = newProjectName.trim();
+    if (!cleanName) return;
+
+    try {
+      const created = await createProject({
+        name: cleanName,
+        hardwarePreference: newProjectHardware,
+        defaultDuration: selectedDuration,
+        defaultAspectRatio: selectedRatio,
+        defaultCaptionStyle: selectedCaptionStyle,
+      });
+      const updated = await refreshProjects();
+      const target = Array.isArray(updated)
+        ? (updated.find((p) => p.project_id === created.project_id) || created)
+        : created;
+      selectProject(target);
+      setShowNewProjectModal(false);
+      setShowSelectProjectModal(false);
+      setNewProjectName('');
+    } catch (err) {
+      alert(`Failed to create project: ${err.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleRenameSubmit = async (e) => {
+    e?.preventDefault();
+    const cleanName = renameInput.trim();
+    if (!projectToRename || !cleanName) return;
+
+    try {
+      const updated = await updateProject(projectToRename.project_id, { name: cleanName });
+      const updatedList = await refreshProjects();
+      if (activeProject?.project_id === projectToRename.project_id) {
+        const refreshedActive = Array.isArray(updatedList)
+          ? updatedList.find((p) => p.project_id === projectToRename.project_id)
+          : null;
+        selectProject(refreshedActive || updated);
+      }
+      setShowRenameModal(false);
+      setProjectToRename(null);
+    } catch (err) {
+      alert(`Failed to rename project: ${err.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleEditSettingsSubmit = async (e) => {
+    e?.preventDefault();
+    if (!projectToEdit) return;
+
+    try {
+      const updated = await updateProject(projectToEdit.project_id, {
+        name: editProjectName.trim(),
+        hardwarePreference: editProjectHardware,
+      });
+      const updatedList = await refreshProjects();
+      if (activeProject?.project_id === projectToEdit.project_id) {
+        const refreshedActive = Array.isArray(updatedList)
+          ? updatedList.find((p) => p.project_id === projectToEdit.project_id)
+          : null;
+        selectProject(refreshedActive || updated);
+      }
+      setShowEditSettingsModal(false);
+      setProjectToEdit(null);
+    } catch (err) {
+      alert(`Failed to update project settings: ${err.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleDeleteSubmit = async () => {
+    if (!projectToDelete) return;
+
+    try {
+      await deleteProject(projectToDelete.project_id);
+      const remaining = await refreshProjects();
+      if (activeProject?.project_id === projectToDelete.project_id) {
+        const next = Array.isArray(remaining) && remaining.length > 0 ? remaining[0] : null;
+        selectProject(next);
+      }
+      setShowDeleteModal(false);
+      setProjectToDelete(null);
+    } catch (err) {
+      alert(`Failed to delete project: ${err.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleOpenStorageFolder = async (targetType, projId = null, jobId = null, clipId = null) => {
+    try {
+      const res = await openStorageFolder({
+        targetType,
+        projectId: projId,
+        jobId,
+        clipId,
+      });
+      setExplorerToast(`Opened in File Explorer: ${res.path || targetType}`);
+      setTimeout(() => setExplorerToast(null), 4000);
+    } catch (err) {
+      console.error('Failed to open storage folder:', err);
+      setExplorerError({
+        message: err.message || 'Unable to open directory in Windows File Explorer.',
+        path: err.path || (targetType === 'downloads' ? 'Videos\\Clipper AI\\Downloaded videos' : ''),
+      });
+    }
+  };
+
+  const handleCopyFolderToClipboard = (pathText) => {
+    if (pathText && navigator.clipboard) {
+      navigator.clipboard.writeText(pathText);
+      setExplorerToast('Folder path copied to clipboard!');
+      setTimeout(() => setExplorerToast(null), 3000);
+    }
+  };
+
+  // Thumbnail Editor Handlers (Feature B)
+  const handleOpenThumbnailEditor = async (cand) => {
+    setThumbnailModalClip(cand);
+    const initialTime = cand.duration_seconds > 1 ? cand.duration_seconds * 0.35 : 0.5;
+    setThumbnailTimestamp(initialTime);
+    setThumbnailActionError(null);
+    setThumbnailActionSuccess(null);
+    setThumbnailActionLoading(false);
+    try {
+      const status = await fetchThumbnailStatus(activeJobId, cand.candidate_id);
+      setThumbnailStatus(status);
+      if (status.timestamp_seconds != null) {
+        setThumbnailTimestamp(status.timestamp_seconds);
+      }
+    } catch {
+      setThumbnailStatus(null);
+    }
+  };
+
+  const handleCloseThumbnailEditor = () => {
+    setThumbnailModalClip(null);
+    setThumbnailStatus(null);
+    setThumbnailActionError(null);
+    setThumbnailActionSuccess(null);
+  };
+
+  const handleStepThumbnailVideo = (delta) => {
+    if (thumbVideoRef.current && thumbnailModalClip) {
+      const dur = thumbVideoRef.current.duration || thumbnailModalClip.duration_seconds || 60;
+      const newTime = Math.max(0, Math.min(dur, (thumbVideoRef.current.currentTime || thumbnailTimestamp) + delta));
+      thumbVideoRef.current.currentTime = newTime;
+      setThumbnailTimestamp(newTime);
+    } else {
+      setThumbnailTimestamp((prev) => Math.max(0, prev + delta));
+    }
+  };
+
+  const handleSaveCustomThumbnail = async () => {
+    if (!thumbnailModalClip || !activeJobId) return;
+    setThumbnailActionLoading('saving');
+    setThumbnailActionError(null);
+    setThumbnailActionSuccess(null);
+    try {
+      await setCustomThumbnail(
+        activeJobId,
+        thumbnailModalClip.candidate_id,
+        thumbnailTimestamp
+      );
+      setThumbnailVersion((prev) => ({
+        ...prev,
+        [thumbnailModalClip.candidate_id]: Date.now(),
+      }));
+      setThumbnailStatus((prev) => ({
+        ...prev,
+        exists: true,
+        is_custom: true,
+        source_type: 'custom_frame',
+        timestamp_seconds: thumbnailTimestamp,
+      }));
+      setThumbnailActionSuccess(`Captured and saved frame at ${thumbnailTimestamp.toFixed(2)}s as thumbnail!`);
+    } catch (err) {
+      setThumbnailActionError(err.message || 'Failed to save custom thumbnail.');
+    } finally {
+      setThumbnailActionLoading(false);
+    }
+  };
+
+  const handleUploadCustomThumbnail = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !thumbnailModalClip || !activeJobId) return;
+    setThumbnailActionLoading('uploading');
+    setThumbnailActionError(null);
+    setThumbnailActionSuccess(null);
+    try {
+      await uploadCustomThumbnail(activeJobId, thumbnailModalClip.candidate_id, file);
+      setThumbnailVersion((prev) => ({
+        ...prev,
+        [thumbnailModalClip.candidate_id]: Date.now(),
+      }));
+      setThumbnailStatus((prev) => ({
+        ...prev,
+        exists: true,
+        is_custom: true,
+        source_type: 'uploaded',
+      }));
+      setThumbnailActionSuccess('Uploaded image saved as custom thumbnail!');
+    } catch (err) {
+      setThumbnailActionError(err.message || 'Failed to upload custom thumbnail.');
+    } finally {
+      setThumbnailActionLoading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleResetThumbnail = async (candId) => {
+    const cid = candId || thumbnailModalClip?.candidate_id;
+    if (!cid || !activeJobId) return;
+    setThumbnailActionLoading('resetting');
+    setThumbnailActionError(null);
+    setThumbnailActionSuccess(null);
+    try {
+      await resetClipThumbnail(activeJobId, cid);
+      setThumbnailVersion((prev) => ({
+        ...prev,
+        [cid]: Date.now(),
+      }));
+      setThumbnailStatus((prev) => ({
+        ...prev,
+        exists: true,
+        is_custom: false,
+        source_type: 'auto',
+      }));
+      setThumbnailActionSuccess('Reset thumbnail to automatic keyframe.');
+    } catch (err) {
+      setThumbnailActionError(err.message || 'Failed to reset thumbnail.');
+    } finally {
+      setThumbnailActionLoading(false);
+    }
+  };
+
+  const handleRegenerateThumbnail = async (candId) => {
+    const cid = candId || thumbnailModalClip?.candidate_id;
+    if (!cid || !activeJobId) return;
+    setThumbnailActionLoading('regenerating');
+    setThumbnailActionError(null);
+    setThumbnailActionSuccess(null);
+    try {
+      await regenerateClipThumbnail(activeJobId, cid);
+      setThumbnailVersion((prev) => ({
+        ...prev,
+        [cid]: Date.now(),
+      }));
+      setThumbnailActionSuccess('Regenerated clip thumbnail keyframe!');
+    } catch (err) {
+      setThumbnailActionError(err.message || 'Failed to regenerate thumbnail.');
+    } finally {
+      setThumbnailActionLoading(false);
+    }
+  };
+
+  // Preview Modal
   const handleOpenPreview = (cand) => {
     setPreviewModalClip(cand);
     setModalRatio(cand.aspect_ratio || selectedRatio);
@@ -482,33 +961,15 @@ function App() {
     setPreviewVideoError(null);
   };
 
-  const isFormLocked =
-    isUploading ||
-    Boolean(
-      activeJobId &&
-        jobStatus?.status !== 'completed' &&
-        jobStatus?.status !== 'failed'
-    );
+  const isJobRunning = Boolean(
+    activeJobId &&
+      jobStatus?.status &&
+      jobStatus.status !== 'completed' &&
+      jobStatus.status !== 'failed' &&
+      jobStatus.status !== 'cancelled'
+  );
 
-  // Active status helper
-  const isPipelineStepActive = (stepNum) => {
-    if (!jobStatus) return false;
-    const s = jobStatus.status;
-    if (stepNum === 1) return s === 'validating' || s === 'downloading';
-    if (stepNum === 2) return s === 'transcribing';
-    if (stepNum === 3) return s === 'selecting';
-    if (stepNum === 4) return s === 'completed';
-    return false;
-  };
-
-  const isPipelineStepComplete = (stepNum) => {
-    if (!jobStatus) return false;
-    const s = jobStatus.status;
-    if (s === 'completed') return true;
-    if (stepNum === 1) return s === 'transcribing' || s === 'selecting';
-    if (stepNum === 2) return s === 'selecting';
-    return false;
-  };
+  const isFormLocked = isUploading || isCancelling || isJobRunning;
 
   // Filter candidates
   const filteredCandidates = (candidatesData?.candidates || []).filter((cand) => {
@@ -518,9 +979,11 @@ function App() {
     return true;
   });
 
+  const currentStepIndex = getStageStepIndex(jobStatus?.status);
+
   return (
     <div className="app-container">
-      {/* 1. FIXED LEFT SIDEBAR (Stitch "Obsidian Precision") */}
+      {/* 1. FIXED LEFT SIDEBAR */}
       <aside className="app-sidebar" aria-label="Sidebar Navigation">
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {/* Logo & Brand Header */}
@@ -528,7 +991,7 @@ function App() {
             <img src={STITCH_LOGO_URL} alt="Clipper AI Logo" className="brand-logo-img" />
             <div className="brand-title-group">
               <h1>Clipper AI</h1>
-              <span className="brand-version-badge">Studio v2.4</span>
+              <span className="brand-version-badge">Studio v2.4 • Phase 21</span>
             </div>
           </div>
 
@@ -550,7 +1013,7 @@ function App() {
                 onClick={() => setActiveTab('projects')}
               >
                 <span className="material-symbols-outlined">folder_open</span>
-                <span>My Projects ({activeJobId ? 1 : 0})</span>
+                <span>My Projects ({Array.isArray(projects) ? projects.length : 0})</span>
               </button>
               <button
                 type="button"
@@ -558,7 +1021,7 @@ function App() {
                 onClick={() => setActiveTab('settings')}
               >
                 <span className="material-symbols-outlined">settings</span>
-                <span>Settings</span>
+                <span>Settings & Storage</span>
               </button>
             </nav>
           </div>
@@ -578,7 +1041,7 @@ function App() {
           </div>
 
           <p className="engine-desc">
-            100% On-Device • Apple Silicon / CUDA / CPU • Zero Cloud Upload
+            100% On-Device • {hardwareInfo?.cuda_available ? 'NVIDIA CUDA Acceleration' : 'CPU Inference'} • Zero Cloud Upload
           </p>
 
           <div className="engine-details-list">
@@ -589,23 +1052,23 @@ function App() {
               </span>
             </div>
             <div className="engine-detail-row">
-              <span>FFmpeg</span>
-              <span className={`engine-detail-val ${healthStatus?.ffmpeg_available ? 'pass' : 'fail'}`}>
-                {healthStatus?.ffmpeg_available ? 'Available' : 'Missing'}
+              <span>Whisper Engine</span>
+              <span className="engine-detail-val pass">
+                {hardwareInfo?.transcription_model || 'faster-whisper'} ({hardwareInfo?.cuda_available ? 'CUDA fp16' : 'CPU int8'})
               </span>
             </div>
             <div className="engine-detail-row">
-              <span>Whisper Engine</span>
+              <span>Hardware</span>
               <span className="engine-detail-val pass">
-                {healthStatus?.transcription_model || 'faster-whisper'}
+                {hardwareInfo?.detected_device ? hardwareInfo.detected_device.split(' ')[0] : 'CPU'}
               </span>
             </div>
-            {healthError && (
-              <div className="engine-detail-row" style={{ color: 'var(--color-error)' }}>
-                <span>Backend Status</span>
-                <span className="engine-detail-val fail" title={healthError}>Offline</span>
-              </div>
-            )}
+            <div className="engine-detail-row">
+              <span>FFmpeg</span>
+              <span className={`engine-detail-val ${healthStatus?.ffmpeg_available ? 'pass' : 'fail'}`}>
+                {healthStatus?.ffmpeg_available ? 'Ready' : 'Missing'}
+              </span>
+            </div>
           </div>
 
           <button
@@ -620,32 +1083,35 @@ function App() {
         </div>
       </aside>
 
-      {/* 2. FIXED TOP HEADER (Stitch Shell Header) */}
+      {/* 2. FIXED TOP HEADER */}
       <header className="app-header">
         <div className="header-left">
-          <div className="header-project-chip">
-            <span className="material-symbols-outlined">videocam</span>
+          <div className="header-project-chip" title="Current active workspace project">
+            <span className="material-symbols-outlined">folder</span>
             <span className="header-project-title">
-              {selectedFile?.name || urlInput || (activeJobId ? `Job #${activeJobId}` : 'New Workspace Session')}
+              {activeProject ? activeProject.name : 'No Project Selected'}
+            </span>
+            <span className="active-project-pill" style={{ marginLeft: '4px' }}>
+              {activeProject?.project_id || 'unlinked'}
             </span>
           </div>
+
           <div className="header-telemetry-pill">
             <span className="telemetry-indicator-dot" />
-            <span>Local Engine Ready • 0 Cloud Data Sent</span>
+            <span>Mode: {hardwarePreference.toUpperCase()}</span>
           </div>
         </div>
 
         <div className="header-right">
-          {candidatesData?.candidates?.length > 0 && (
-            <button
-              type="button"
-              className="btn-header-export"
-              onClick={() => handleOpenPreview(candidatesData.candidates[0])}
-            >
-              <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>ios_share</span>
-              <span>Quick Export</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn-header-export"
+            onClick={() => handleOpenStorageFolder('downloads')}
+            title="Open Dedicated Downloads Folder in Explorer"
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>download_for_offline</span>
+            <span>Downloads Folder</span>
+          </button>
 
           <button
             type="button"
@@ -666,13 +1132,66 @@ function App() {
       {/* 3. MAIN WORKSPACE VIEW */}
       <main className="main-wrapper">
         <div className="canvas-container">
-          {/* Ambient Lighting Leaks */}
+          {/* Ambient Lighting */}
           <div className="ambient-glow-violet" />
           <div className="ambient-glow-emerald" />
 
           {/* TAB 1: CREATE CLIPS */}
           {activeTab === 'new' && (
             <div className="tab-view active" key="tab-new">
+              {/* Feature 9: Active Project Status Bar */}
+              <div className="active-project-bar">
+                <div className="active-project-info">
+                  <span className="active-project-pill">Active Project</span>
+                  <span className="active-project-title">
+                    {activeProject ? activeProject.name : 'No Project Active — Create or Select Below'}
+                  </span>
+                  {activeProject && (
+                    <span className="active-project-meta">
+                      ID: {activeProject.project_id} • Hardware: {(activeProject.hardware_preference || 'auto').toUpperCase()}
+                    </span>
+                  )}
+                </div>
+
+                <div className="active-project-actions">
+                  {Array.isArray(projects) && projects.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn-project-action"
+                      onClick={() => setShowSelectProjectModal(true)}
+                      disabled={isFormLocked}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>swap_horiz</span>
+                      <span>Switch Project</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-project-action"
+                    onClick={() => {
+                      setNewProjectName('');
+                      setNewProjectHardware(hardwarePreference);
+                      setShowNewProjectModal(true);
+                    }}
+                    disabled={isFormLocked}
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>add</span>
+                    <span>New Project</span>
+                  </button>
+                  {activeProject && (
+                    <button
+                      type="button"
+                      className="btn-project-action"
+                      onClick={() => handleOpenStorageFolder('project', activeProject.project_id)}
+                      title="Open project storage directory in Windows Explorer"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>folder_open</span>
+                      <span>Open Folder</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
               {/* HERO SECTION */}
               <section className="hero-section">
                 <div className="hero-telemetry-row">
@@ -681,9 +1200,11 @@ function App() {
                       <span className="engine-dot-ping" />
                       <span className="engine-dot-core" />
                     </span>
-                    <span className="hero-engine-label">Local Whisper + Vision Engine Active</span>
+                    <span className="hero-engine-label">Local Inference Engine</span>
                     <span className="hero-engine-divider">•</span>
-                    <span className="hero-engine-tag">Metal / CPU int8</span>
+                    <span className="hero-engine-tag">
+                      {hardwareInfo?.cuda_available ? 'NVIDIA GPU Acceleration' : 'CPU Optimized'}
+                    </span>
                     <span className="hero-engine-divider">•</span>
                     <span className="hero-engine-tag">Zero Cloud Egress</span>
                   </div>
@@ -692,7 +1213,9 @@ function App() {
                     <span className="material-symbols-outlined" style={{ color: 'var(--color-success)', fontSize: '16px' }}>
                       bolt
                     </span>
-                    <span>Model: {healthStatus?.transcription_model || 'small'} (In-Memory)</span>
+                    <span>
+                      {hardwareInfo?.detected_device || 'Intel/AMD CPU'}
+                    </span>
                   </div>
                 </div>
 
@@ -702,19 +1225,23 @@ function App() {
                       Turn long videos into <span className="hero-highlight">standout clips</span>.
                     </h1>
                     <p className="hero-subtitle">
-                      Automatic viral highlight detection, word-synced animated captions, and instant multi-platform export. Runs 100% locally on your machine.
+                      Automatic highlight detection, word-synced animated captions, and multi-format MP4 export. Runs 100% locally on your machine.
                     </p>
                   </div>
 
                   <div className="hero-stat-card">
                     <div className="hero-stat-item">
-                      <span className="hero-stat-label">Engine Latency</span>
-                      <span className="hero-stat-value">4.8x Real-Time</span>
+                      <span className="hero-stat-label">Throughput</span>
+                      <span className="hero-stat-value">
+                        {hardwareInfo?.cuda_available ? '4.8x Real-Time' : '1.8x Real-Time'}
+                      </span>
                     </div>
                     <div className="hero-stat-divider" />
                     <div className="hero-stat-item">
                       <span className="hero-stat-label">Privacy Mode</span>
-                      <span className="hero-stat-value" style={{ color: 'var(--text-primary)' }}>100% On-Device</span>
+                      <span className="hero-stat-value" style={{ color: 'var(--color-success-dim)' }}>
+                        100% On-Device
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -749,376 +1276,137 @@ function App() {
                         <span>Import from URL</span>
                       </button>
                     </div>
-                    <span className="card-tag-label">Source Workspace</span>
+
+                    <span className="card-tag-label">
+                      MAX 1000MB • LOCAL STORAGE
+                    </span>
                   </div>
 
-                  {/* Global Hidden File Input (Always available across Upload & URL matching workflows) */}
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept={ALLOWED_EXTS.join(',')}
-                    style={{ display: 'none' }}
-                    onChange={handleFileInputChange}
-                    disabled={isFormLocked}
-                  />
-
-                  {/* Upload Pane */}
+                  {/* Upload Dropzone */}
                   {sourceType === 'upload' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                      {/* Dropzone */}
-                      <div
-                        className="upload-dropzone-tactile"
-                        onClick={() => { if (!isFormLocked) fileInputRef.current?.click(); }}
-                        onDragOver={handleDragOver}
-                        onDragLeave={handleDragLeave}
-                        onDrop={handleDrop}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            fileInputRef.current?.click();
-                          }
-                        }}
-                      >
-                        <div className="upload-icon-box">
-                          <span className="material-symbols-outlined">cloud_upload</span>
-                        </div>
-                        <h2 className="upload-drop-title">
-                          Drop raw video file here or <span className="browse-link">browse files</span>
-                        </h2>
-                        <p className="upload-drop-desc">
-                          Optimized for high-bitrate longform keynotes, podcasts, streams & interviews
-                        </p>
-                        <div className="upload-badge-row">
-                          <span className="format-pill">MP4</span>
-                          <span className="format-pill">MOV</span>
-                          <span className="format-pill">MKV</span>
-                          <span className="format-pill">WEBM</span>
-                          <span className="format-limit-note">Up to 4K • 1000MB Local Max</span>
-                        </div>
-                      </div>
+                    <div
+                      className={`upload-dropzone-tactile ${selectedFile ? 'has-file' : ''}`}
+                      onDragOver={handleDragOver}
+                      onDragLeave={handleDragLeave}
+                      onDrop={handleDrop}
+                      onClick={() => !isFormLocked && fileInputRef.current?.click()}
+                    >
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".mp4,.mov,.webm,.mkv"
+                        style={{ display: 'none' }}
+                        onChange={handleFileInputChange}
+                        disabled={isFormLocked}
+                      />
 
-                      {/* Loaded File Card (Stitch Presentation Frame) */}
-                      {selectedFile && (
-                        <div className="loaded-file-card">
-                          <div className="loaded-file-left">
-                            <div className="loaded-file-thumb">
-                              <img src={STITCH_STAGE_POSTER_URL} alt="Video Frame Poster" className="loaded-file-img" />
-                              <span className="loaded-file-res-tag">4K</span>
-                            </div>
-                            <div className="loaded-file-info">
-                              <div className="loaded-file-name-row">
-                                <span className="loaded-file-name" title={selectedFile.name}>
-                                  {selectedFile.name}
-                                </span>
-                                <span className="badge-ready">READY</span>
-                              </div>
-                              <div className="loaded-file-meta">
-                                <span>{formatBytes(selectedFile.size)}</span>
-                                {jobStatus?.metadata?.duration_seconds != null && (
-                                  <>
-                                    <span>•</span>
-                                    <span>{formatDuration(jobStatus.metadata.duration_seconds)}</span>
-                                  </>
-                                )}
-                                <span>•</span>
-                                <span>Local Disk Storage</span>
-                              </div>
-                            </div>
+                      {selectedFile ? (
+                        <div className="dropzone-file-selected-box">
+                          <span className="material-symbols-outlined" style={{ fontSize: '36px', color: 'var(--accent-primary)' }}>
+                            check_circle
+                          </span>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                            <span style={{ fontWeight: 600, fontSize: '15px' }}>{selectedFile.name}</span>
+                            <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                              {formatBytes(selectedFile.size)} • Click or drop another file to replace
+                            </span>
                           </div>
-
-                          <div className="loaded-file-actions">
-                            <button
-                              type="button"
-                              className="btn-file-subtle"
-                              onClick={() => fileInputRef.current?.click()}
-                              disabled={isFormLocked}
-                            >
-                              <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>swap_horiz</span>
-                              <span>Replace</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-file-subtle danger"
-                              onClick={() => {
-                                setSelectedFile(null);
-                                if (fileInputRef.current) fileInputRef.current.value = '';
-                              }}
-                              disabled={isFormLocked}
-                            >
-                              <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>delete</span>
-                              <span>Clear</span>
-                            </button>
+                        </div>
+                      ) : (
+                        <div className="dropzone-empty-box">
+                          <div className="dropzone-icon-circle">
+                            <span className="material-symbols-outlined" style={{ fontSize: '28px', color: 'var(--accent-primary)' }}>
+                              cloud_upload
+                            </span>
                           </div>
+                          <span style={{ fontWeight: 600, fontSize: '15px', color: 'var(--text-primary)' }}>
+                            Drop video here, or <span style={{ color: 'var(--accent-hover)', textDecoration: 'underline' }}>browse</span>
+                          </span>
+                          <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                            Supports MP4, MOV, WEBM, MKV up to 1000 MB
+                          </span>
                         </div>
                       )}
                     </div>
                   )}
 
-                  {/* URL Import Pane (4 Explicit Source States) */}
+                  {/* URL Input Form */}
                   {sourceType === 'url' && (
-                    <div className="url-input-pane">
-                      <div className="url-input-box">
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                      <div className="sunken-field-box">
                         <span className="material-symbols-outlined" style={{ color: 'var(--outline)', fontSize: '20px' }}>
                           link
                         </span>
                         <input
                           type="url"
-                          className="url-native-input"
-                          placeholder={
-                            isYt
-                              ? 'https://www.youtube.com/watch?v=...'
-                              : isUnsupported
-                              ? 'https://... (portal links cannot be downloaded)'
-                              : 'https://... or direct MP4/WebM URL'
-                          }
+                          className="sunken-input"
+                          placeholder="Paste YouTube video or direct MP4 URL..."
                           value={urlInput}
                           onChange={(e) => setUrlInput(e.target.value)}
                           disabled={isFormLocked}
                         />
-
-                        {/* Explicit button depending on source state */}
-                        {isYt ? (
-                          <div style={{ display: 'flex', gap: '8px' }}>
-                            <button
-                              type="button"
-                              className={`btn-url-action ${ytLoading ? 'loading' : ytMeta ? 'inspected' : ''}`}
-                              onClick={() => performYtInspect(urlInput)}
-                              disabled={ytLoading || isFormLocked}
-                              title="Inspect public YouTube metadata via official oEmbed"
-                            >
-                              <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>
-                                {ytLoading ? 'sync' : ytMeta ? 'verified' : 'search'}
-                              </span>
-                              <span>{ytLoading ? 'Inspecting...' : ytMeta ? 'Inspected' : 'Inspect'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-fetch-stream"
-                              onClick={handleProcessClick}
-                              disabled={!urlInput.trim() || isFormLocked}
-                              title="Download eligible YouTube video and process clips automatically"
-                            >
-                              <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>download</span>
-                              <span>Fetch &amp; Clip</span>
-                            </button>
-                          </div>
-                        ) : isUnsupported ? (
-                          <div className="url-status-pill restricted" title="Streaming portal pages are restricted">
-                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>block</span>
-                            <span>Restricted</span>
-                          </div>
-                        ) : (
+                        {urlInput && (
                           <button
                             type="button"
-                            className="btn-fetch-stream"
-                            onClick={handleProcessClick}
-                            disabled={!urlInput.trim() || isFormLocked}
+                            className="btn-clear-input"
+                            onClick={() => setUrlInput('')}
+                            disabled={isFormLocked}
                           >
-                            <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>download</span>
-                            <span>Fetch Stream</span>
+                            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>close</span>
                           </button>
                         )}
                       </div>
 
-                      {/* State 1: YouTube Metadata Inspection & Creator Upload Action */}
+                      {/* YouTube Card Metadata */}
                       {isYt && (
-                        <div className="yt-inspector-card-tactile">
-                          {ytLoading && !ytMeta && (
-                            <div className="yt-loading-state">
-                              <span className="material-symbols-outlined spin" style={{ color: 'var(--accent-primary)', fontSize: '22px' }}>sync</span>
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                <span style={{ fontWeight: 600, fontSize: '13px' }}>Inspecting YouTube Video...</span>
-                                <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Retrieving public metadata via official YouTube oEmbed</span>
-                              </div>
+                        <div className="yt-inspect-box">
+                          {ytLoading && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text-secondary)', fontSize: '13px' }}>
+                              <span className="material-symbols-outlined spin" style={{ fontSize: '18px' }}>sync</span>
+                              <span>Probing video metadata...</span>
                             </div>
                           )}
 
-                          {ytError && !ytMeta && (
-                            <div className="yt-error-state">
-                              <span className="material-symbols-outlined" style={{ color: 'var(--color-warning)', fontSize: '20px' }}>info</span>
-                              <div style={{ flex: 1 }}>
-                                <span style={{ fontWeight: 600, fontSize: '13px' }}>YouTube Metadata Inspection Notice</span>
-                                <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>{ytError}</p>
-                                <button
-                                  type="button"
-                                  className="btn-file-subtle"
-                                  style={{ marginTop: '8px' }}
-                                  onClick={() => fileInputRef.current?.click()}
-                                >
-                                  <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>upload_file</span>
-                                  <span>Upload video file manually</span>
-                                </button>
-                              </div>
+                          {ytError && (
+                            <div style={{ color: 'var(--color-error)', fontSize: '13px' }}>
+                              ⚠️ {ytError}
                             </div>
                           )}
 
                           {ytMeta && (
-                            <>
-                              <div className="yt-preview-row">
-                                {ytMeta.thumbnail_url && (
-                                  <div className="yt-thumb-box">
-                                    <img src={ytMeta.thumbnail_url} alt={ytMeta.title || 'YouTube thumbnail'} className="yt-thumb-img" />
-                                    {ytMeta.duration_seconds && (
-                                      <span className="yt-duration-tag">{formatDuration(ytMeta.duration_seconds)}</span>
-                                    )}
-                                  </div>
-                                )}
-                                <div className="yt-meta-info-col">
-                                  <span className="yt-meta-title" title={ytMeta.title}>{ytMeta.title || 'YouTube Video'}</span>
-                                  <span className="yt-meta-author">{ytMeta.author_name || 'YouTube Creator'}</span>
-                                  <div className="yt-telemetry-badge">
-                                    <span className="material-symbols-outlined" style={{ fontSize: '13px', color: 'var(--color-success)' }}>verified</span>
-                                    <span>Public Metadata Available • Automatic Ingestion Enabled</span>
-                                  </div>
-                                </div>
+                            <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                              {ytMeta.thumbnail_url && (
+                                <img
+                                  src={ytMeta.thumbnail_url}
+                                  alt="YouTube Thumbnail"
+                                  style={{ width: '80px', height: '48px', objectFit: 'cover', borderRadius: '4px' }}
+                                />
+                              )}
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                <span style={{ fontWeight: 600, fontSize: '13px', color: 'var(--text-primary)' }}>
+                                  {ytMeta.title}
+                                </span>
+                                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                                  {ytMeta.author_name || 'YouTube Creator'}
+                                </span>
                               </div>
-
-                              <div className="yt-restriction-box">
-                                <div className="yt-restriction-header">
-                                  <span className="material-symbols-outlined" style={{ fontSize: '16px', color: 'var(--accent-primary)' }}>info</span>
-                                  <strong>Automatic YouTube Media Pipeline</strong>
-                                </div>
-                                <p className="yt-restriction-text">
-                                  Eligible public YouTube videos can be automatically downloaded and processed locally. If a video is private, age-restricted, or blocked by platform access controls, download the master file from YouTube Studio and drop it below.
-                                </p>
-                                <div className="yt-guidance-callout">
-                                  <span className="material-symbols-outlined" style={{ fontSize: '15px', color: 'var(--color-success)' }}>bolt</span>
-                                  <span>
-                                    <strong>Ready to Clip:</strong> Click <strong>Fetch &amp; Clip</strong> above or <strong>Fetch &amp; Generate Clips</strong> below to begin automatic processing.
-                                  </span>
-                                </div>
-                              </div>
-                            </>
-                          )}
-
-                          {/* Matching Source Video Dropzone & Generation CTA */}
-                          <div className="yt-file-upload-action-box">
-                            {selectedFile ? (
-                              <>
-                                <div className="yt-selected-file-pill">
-                                  <div className="yt-file-indicator">
-                                    <span className="material-symbols-outlined" style={{ color: 'var(--color-success)', fontSize: '20px' }}>verified</span>
-                                    <div className="yt-selected-file-details">
-                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                        <span className="yt-selected-file-name" title={selectedFile.name}>{selectedFile.name}</span>
-                                        <span className="badge-ready" style={{ fontSize: '10px' }}>MATCHED SOURCE</span>
-                                      </div>
-                                      <span className="yt-selected-file-size">
-                                        {formatBytes(selectedFile.size)} • Ready for FFprobe validation, transcription &amp; clipping
-                                      </span>
-                                      {ytMeta?.title && (
-                                        <span style={{ fontSize: '11px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                                          Associated with: <strong>{ytMeta.title}</strong>
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                                    <button
-                                      type="button"
-                                      className="btn-file-subtle"
-                                      onClick={() => fileInputRef.current?.click()}
-                                      disabled={isFormLocked}
-                                      title="Replace file"
-                                    >
-                                      <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>swap_horiz</span>
-                                      <span>Replace</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="btn-file-subtle danger"
-                                      onClick={() => {
-                                        setSelectedFile(null);
-                                        if (fileInputRef.current) fileInputRef.current.value = '';
-                                      }}
-                                      disabled={isFormLocked}
-                                      title="Remove file"
-                                    >
-                                      <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>delete</span>
-                                    </button>
-                                  </div>
-                                </div>
-
-                                <button
-                                  type="button"
-                                  className="btn-yt-generate-action"
-                                  onClick={handleUploadAndInspect}
-                                  disabled={isFormLocked}
-                                >
-                                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>auto_awesome</span>
-                                  <span>Generate Shorts from Matching Video</span>
-                                </button>
-                              </>
-                            ) : (
-                              <div
-                                className="yt-matching-dropzone"
-                                onClick={() => { if (!isFormLocked) fileInputRef.current?.click(); }}
-                                onDragOver={handleDragOver}
-                                onDragLeave={handleDragLeave}
-                                onDrop={handleDrop}
-                                role="button"
-                                tabIndex={0}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' || e.key === ' ') {
-                                    e.preventDefault();
-                                    fileInputRef.current?.click();
-                                  }
-                                }}
-                              >
-                                <div className="yt-dropzone-icon-box">
-                                  <span className="material-symbols-outlined">upload_file</span>
-                                </div>
-                                <div className="yt-dropzone-text-group">
-                                  <span className="yt-dropzone-title">
-                                    Drop matching source video here or <span className="browse-link">browse files</span>
-                                  </span>
-                                  <span className="yt-dropzone-subtitle">
-                                    Upload the original master file exported from YouTube Studio (or your camera archive) for {ytMeta?.title ? `"${ytMeta.title}"` : 'this video'}.
-                                  </span>
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* State 2: Unsupported Streaming Platform */}
-                      {isUnsupported && (
-                        <div className="unsupported-source-card-tactile">
-                          <div className="unsupported-header">
-                            <span className="material-symbols-outlined" style={{ color: 'var(--color-warning)', fontSize: '22px' }}>block</span>
-                            <div>
-                              <span style={{ fontWeight: 600, fontSize: '13px' }}>Streaming Portal URL Restricted</span>
-                              <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', lineHeight: 1.4 }}>
-                                Direct web pages from social streaming portals cannot be downloaded directly because portal pages are not raw media streams.
-                              </p>
                             </div>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn-yt-upload-action"
-                            style={{ marginTop: '8px' }}
-                            onClick={() => fileInputRef.current?.click()}
-                            disabled={isFormLocked}
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>upload_file</span>
-                            <span>Upload Local Video File (.mp4, .mov, .webm)</span>
-                          </button>
+                          )}
                         </div>
                       )}
 
-                      {/* State 3: Supported Direct Video URL */}
-                      {!isYt && !isUnsupported && urlInput.trim() && (
+                      {/* Notice about centralized download */}
+                      {urlInput.trim() && (
                         <div className="direct-url-note-box">
-                          <span className="material-symbols-outlined" style={{ color: 'var(--color-success)', fontSize: '18px' }}>check_circle</span>
+                          <span className="material-symbols-outlined" style={{ color: 'var(--color-success)', fontSize: '18px' }}>
+                            save_alt
+                          </span>
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
                             <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)' }}>
-                              Direct Media Stream Destination
+                              Centralized Storage Ingestion
                             </span>
                             <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                              Clipper AI will safely stream and validate this direct media file into your local workspace.
+                              Acquired videos will be safely stored under: Videos\Clipper AI\Downloaded videos\
                             </span>
                           </div>
                         </div>
@@ -1128,35 +1416,16 @@ function App() {
 
                   {/* Error Banners */}
                   {clientError && (
-                    <div className="error-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '12px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px' }}>
-                      <strong>{clientError.code}:</strong> {clientError.message}
+                    <div className="error-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '12px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px', marginTop: '12px' }}>
+                      <strong>{clientError.code || 'Notice'}:</strong> {clientError.message}
+                      {clientError.action && <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--text-secondary)' }}>{clientError.action}</div>}
                     </div>
                   )}
 
                   {jobError && (
-                    <div className="error-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '12px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px' }}>
-                      <strong>{jobError.code || 'Error'}:</strong> {jobError.message}
+                    <div className="error-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '12px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px', marginTop: '12px' }}>
+                      <strong>{jobError.code || 'Job Error'}:</strong> {jobError.message}
                       {jobError.action && <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--text-secondary)' }}>{jobError.action}</div>}
-                    </div>
-                  )}
-
-                  {/* Active Upload / Pipeline Progress Bar */}
-                  {(isUploading || (jobStatus && jobStatus.status !== 'completed' && jobStatus.status !== 'failed')) && (
-                    <div className="stepper-progress-box">
-                      <div className="progress-header-row">
-                        <span style={{ color: 'var(--text-primary)' }}>
-                          {isUploading ? 'Transferring video to local job workspace...' : (jobStatus?.message || 'Processing video on device...')}
-                        </span>
-                        <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-primary)' }}>
-                          {isUploading ? `${uploadProgress}%` : (jobStatus?.status?.toUpperCase() || 'RUNNING')}
-                        </span>
-                      </div>
-                      <div className="progress-track">
-                        <div
-                          className="progress-fill"
-                          style={{ width: isUploading ? `${uploadProgress}%` : '85%' }}
-                        />
-                      </div>
                     </div>
                   )}
                 </div>
@@ -1169,8 +1438,49 @@ function App() {
                       <h2 style={{ fontSize: '16px', fontWeight: 600 }}>Clip Configuration</h2>
                     </div>
                     <span className="card-tag-label" style={{ color: 'var(--accent-primary)' }}>
-                      PRESET: VIRAL TIKTOK/REELS
+                      PRESET: STUDIO SHORT-FORM
                     </span>
+                  </div>
+
+                  {/* Feature 1: User-Selectable Clip Count */}
+                  <div className="config-group">
+                    <div className="config-label-row">
+                      <span className="config-label">Clips to Generate</span>
+                      <span className="config-val-pill">{targetClipCount} Clips Target</span>
+                    </div>
+                    <div className="clip-count-grid">
+                      {CLIP_PRESETS.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          className={`btn-count-chip ${!isCustomClipCount && targetClipCount === preset ? 'active' : ''}`}
+                          onClick={() => handleClipCountPreset(preset)}
+                          disabled={isFormLocked}
+                        >
+                          {preset} clips
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className={`btn-count-chip ${isCustomClipCount ? 'active' : ''}`}
+                        onClick={() => setIsCustomClipCount(true)}
+                        disabled={isFormLocked}
+                      >
+                        Custom
+                      </button>
+                      {isCustomClipCount && (
+                        <input
+                          type="number"
+                          min="1"
+                          max="30"
+                          className="custom-count-input"
+                          value={customClipCountInput}
+                          onChange={handleCustomClipCountChange}
+                          disabled={isFormLocked}
+                          title="Enter number of clips (1 to 30)"
+                        />
+                      )}
+                    </div>
                   </div>
 
                   {/* Target Clip Duration */}
@@ -1235,6 +1545,42 @@ function App() {
                     </div>
                   </div>
 
+                  {/* Feature 6: Hardware Preference */}
+                  <div className="config-group">
+                    <div className="config-label-row">
+                      <span className="config-label">Inference Hardware</span>
+                      <span className="config-val-pill">{hardwarePreference.toUpperCase()}</span>
+                    </div>
+                    <div className="hardware-selector-row">
+                      {HARDWARE_MODES.map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          className={`btn-hardware-pill ${hardwarePreference === mode.id ? 'active' : ''}`}
+                          onClick={() => setHardwarePreference(mode.id)}
+                          disabled={isFormLocked}
+                        >
+                          <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>
+                            {mode.id === 'gpu' ? 'memory' : mode.id === 'cpu' ? 'developer_board' : 'auto_mode'}
+                          </span>
+                          <span>{mode.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="hardware-detected-note">
+                      <span className="material-symbols-outlined" style={{ fontSize: '13px', color: hardwarePreference === 'gpu' && !hardwareInfo?.cuda_available ? 'var(--color-danger, #ef4444)' : hardwareInfo?.cuda_available ? 'var(--color-success)' : 'var(--outline)' }}>
+                        {hardwarePreference === 'gpu' && !hardwareInfo?.cuda_available ? 'warning' : hardwareInfo?.cuda_available ? 'check_circle' : 'info'}
+                      </span>
+                      <span>
+                        {hardwarePreference === 'gpu' && !hardwareInfo?.cuda_available
+                          ? 'CUDA runtime (cublas64_12.dll) not detected. Explicit GPU selection will fail; use CPU or Auto.'
+                          : hardwareInfo?.cuda_available
+                          ? `GPU Available: ${hardwareInfo.detected_device} (CTranslate2 float16)`
+                          : 'CPU int8 mode active (safe & reliable on all Windows hardware).'}
+                      </span>
+                    </div>
+                  </div>
+
                   {/* Custom AI Directive */}
                   <div className="config-group">
                     <label htmlFor="ai-directive-input" className="config-label">
@@ -1264,162 +1610,206 @@ function App() {
                     }
                   >
                     <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>
-                      {isFormLocked
-                        ? 'sync'
-                        : isYt && !selectedFile
-                        ? 'bolt'
-                        : isUnsupported && !selectedFile
-                        ? 'upload_file'
-                        : sourceType === 'upload' && !selectedFile
-                        ? 'upload_file'
-                        : 'bolt'}
+                      {isFormLocked ? 'sync' : 'bolt'}
                     </span>
                     <span>
                       {isFormLocked
-                        ? 'Analyzing Video Locally...'
+                        ? isCancelling
+                          ? 'Cancellation requested…'
+                          : 'Processing on Device...'
                         : sourceType === 'upload'
                         ? selectedFile
-                          ? 'Generate Clips with Local AI'
+                          ? `Generate ${targetClipCount} Clips with Local AI`
                           : 'Select Video File to Begin'
                         : isYt
-                        ? selectedFile
-                          ? 'Generate Clips from Upload'
-                          : 'Fetch & Generate Clips'
-                        : isUnsupported
-                        ? selectedFile
-                          ? 'Generate Clips with Local AI'
-                          : 'Upload Video File to Clip'
-                        : 'Import & Generate Clips'}
+                        ? `Generate ${targetClipCount} Clips from YouTube`
+                        : `Import & Generate ${targetClipCount} Clips`}
                     </span>
-                    <span className="cta-est-pill">~1m 40s</span>
+                    <span className="cta-est-pill">
+                      {targetClipCount} clips target
+                    </span>
                   </button>
                 </div>
               </section>
 
-              {/* 3. INFERENCE PIPELINE STEPPER (Section 3 from Stitch) */}
-              {(activeJobId || jobStatus) && (
-                <section className="pipeline-section">
-                  <div className="pipeline-header">
-                    <div className="pipeline-title-group">
+              {/* Feature 2 & 3: REALISTIC PROCESSING ETA & PIPELINE STATUS */}
+              {(isUploading || activeJobId || jobStatus) && (
+                <section className="eta-panel-card">
+                  <div className="eta-panel-header">
+                    <div className="eta-status-badge">
                       <span className="pipeline-pulse-dot" />
-                      <h2 className="pipeline-title">Local Inference Pipeline Status</h2>
-                      <span className="pipeline-badge-accel">HARDWARE ACCELERATION 100%</span>
-                    </div>
-                    <div className="pipeline-throughput-stat">
-                      Throughput: <strong>4.8x real-time</strong> • {candidatesData?.candidates?.length || 0} candidate highlights isolated
-                    </div>
-                  </div>
-
-                  <div className="stepper-grid">
-                    {/* Step 1 */}
-                    <div className={`step-card ${isPipelineStepActive(1) ? 'active' : ''}`}>
-                      <div className={`step-icon-circle ${isPipelineStepComplete(1) ? '' : isPipelineStepActive(1) ? 'active-spin' : 'pending'}`}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
-                          {isPipelineStepComplete(1) ? 'check' : isPipelineStepActive(1) ? 'sync' : 'upload'}
-                        </span>
-                      </div>
-                      <div className="step-info">
-                        <span className="step-name">1. Stream Indexed</span>
-                        <span className="step-status-mono">
-                          {isPipelineStepComplete(1) ? 'Complete' : isPipelineStepActive(1) ? 'Validating' : 'Pending'}
-                        </span>
-                        <span className="step-sub-note">FFprobe media container probe</span>
-                      </div>
+                      <span>
+                        {isCancelling
+                          ? 'Cancellation requested…'
+                          : jobStatus?.status === 'cancelled'
+                          ? 'Processing Cancelled'
+                          : jobStatus?.status === 'completed'
+                          ? 'Processing Complete'
+                          : jobStatus?.status === 'failed'
+                          ? 'Processing Failed'
+                          : isUploading
+                          ? 'Transferring media to project workspace'
+                          : jobStatus?.message || 'Processing video pipeline'}
+                      </span>
                     </div>
 
-                    {/* Step 2 */}
-                    <div className={`step-card ${isPipelineStepActive(2) ? 'active' : ''}`}>
-                      <div className={`step-icon-circle ${isPipelineStepComplete(2) ? '' : isPipelineStepActive(2) ? 'active-spin' : 'pending'}`}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
-                          {isPipelineStepComplete(2) ? 'check' : isPipelineStepActive(2) ? 'sync' : 'record_voice_over'}
-                        </span>
-                      </div>
-                      <div className="step-info">
-                        <span className="step-name">2. Transcribing Audio</span>
-                        <span className="step-status-mono">
-                          {isPipelineStepComplete(2) ? 'Transcribed' : isPipelineStepActive(2) ? 'Whisper CPU int8' : 'Pending'}
-                        </span>
-                        <span className="step-sub-note">Timestamped segment tokens</span>
-                      </div>
-                    </div>
-
-                    {/* Step 3 */}
-                    <div className={`step-card ${isPipelineStepActive(3) ? 'active' : ''}`}>
-                      <div className={`step-icon-circle ${isPipelineStepComplete(3) ? '' : isPipelineStepActive(3) ? 'active-spin' : 'pending'}`}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
-                          {isPipelineStepComplete(3) ? 'check' : isPipelineStepActive(3) ? 'sync' : 'auto_awesome'}
-                        </span>
-                      </div>
-                      <div className="step-info">
-                        <span className="step-name">3. Finding Highlights</span>
-                        <span className="step-status-mono active-color">
-                          {isPipelineStepComplete(3) ? 'Highlights Ranked' : isPipelineStepActive(3) ? 'Scoring Cadence' : 'Pending'}
-                        </span>
-                        <span className="step-sub-note">Deterministic viral heuristics</span>
-                      </div>
-                    </div>
-
-                    {/* Step 4 */}
-                    <div className={`step-card ${isPipelineStepActive(4) ? 'active' : ''}`}>
-                      <div className={`step-icon-circle ${isPipelineStepComplete(4) ? '' : 'pending'}`}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
-                          {isPipelineStepComplete(4) ? 'check' : 'movie'}
-                        </span>
-                      </div>
-                      <div className="step-info">
-                        <span className="step-name">4. Ready to Export</span>
-                        <span className="step-status-mono">
-                          {isPipelineStepComplete(4) ? 'Streamable' : 'Pending'}
-                        </span>
-                        <span className="step-sub-note">FFmpeg filter graph renderer</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Audio Waveform & Transcript Ribbon */}
-                  {transcriptData && (
-                    <div className="waveform-transcript-drawer">
-                      <div className="waveform-header">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '16px' }}>
-                            graphic_eq
-                          </span>
-                          <span>Live Audio Waveform & Speech-To-Text Word Alignment</span>
-                        </div>
-                        <span>Segments: {transcriptData.segments?.length || 0}</span>
-                      </div>
-
-                      {/* Waveform Bars Visualizer */}
-                      <div className="waveform-bars-row">
-                        {[4, 8, 14, 22, 28, 20, 26, 18, 12, 16, 24, 30, 26, 14, 8, 16, 24, 30, 22, 10, 18, 26, 32, 28, 16, 10, 14, 22, 30, 18].map((h, idx) => (
-                          <div
-                            key={idx}
-                            className={`wave-bar ${idx >= 10 && idx <= 22 ? 'highlight' : idx > 22 ? 'emerald' : ''}`}
-                            style={{ height: `${h}px` }}
-                          />
-                        ))}
-                      </div>
-
-                      {transcriptData.segments?.[0] && (
-                        <div className="transcript-ribbon-excerpt">
-                          <span className="transcript-timecode">[{formatTimeOnly(transcriptData.segments[0].start)}]</span>
-                          <span>"...</span>
-                          <span className="transcript-pill-quote">{transcriptData.segments[0].text}</span>
-                          <span>..."</span>
-                        </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      {/* Cancel Button (Feature 3) */}
+                      {isJobRunning && (
+                        <button
+                          type="button"
+                          className="btn-cancel-job"
+                          onClick={handleRequestCancel}
+                          disabled={isCancelling}
+                        >
+                          <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>cancel</span>
+                          <span>{isCancelling ? 'Cancelling…' : 'Cancel Job'}</span>
+                        </button>
                       )}
+
+                      {/* Retry Button if failed or cancelled */}
+                      {(jobStatus?.status === 'failed' || jobStatus?.status === 'cancelled') && (
+                        <button
+                          type="button"
+                          className="btn-fetch-stream"
+                          onClick={handleProcessClick}
+                        >
+                          <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>replay</span>
+                          <span>Retry Job</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn-file-subtle"
+                        onClick={handleReset}
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* ETA Metrics Row (Feature 2) */}
+                  <div className="eta-metrics-row">
+                    <div className="eta-metric-box">
+                      <span className="eta-metric-label">Elapsed Time</span>
+                      <span className="eta-metric-value">{formatTimeOnly(elapsedTimer)}</span>
+                    </div>
+
+                    <div className="eta-metric-box">
+                      <span className="eta-metric-label">Estimated Remaining</span>
+                      <span className="eta-metric-value" style={{ color: 'var(--accent-hover)' }}>
+                        {jobStatus?.status === 'completed'
+                          ? '00:00'
+                          : jobStatus?.status === 'cancelled'
+                          ? 'Cancelled'
+                          : jobStatus?.eta_seconds != null && jobStatus.eta_seconds > 0
+                          ? `~${Math.round(jobStatus.eta_seconds)}s`
+                          : isJobRunning
+                          ? 'Calculating estimate…'
+                          : '--'}
+                      </span>
+                    </div>
+
+                    <div className="eta-metric-box">
+                      <span className="eta-metric-label">Clips Progress</span>
+                      <span className="eta-metric-value">
+                        {jobStatus?.completed_clips_count || candidatesData?.candidates?.length || 0} / {jobStatus?.target_clip_count || targetClipCount}
+                      </span>
+                    </div>
+
+                    <div className="eta-metric-box">
+                      <span className="eta-metric-label">Hardware Device</span>
+                      <span className="eta-metric-value" style={{ fontSize: '13px', color: 'var(--color-success-dim)' }}>
+                        {jobStatus?.actual_device
+                          ? `${jobStatus.actual_device.split(' ')[0]} (${jobStatus.actual_compute_type || 'auto'})`
+                          : hardwareInfo?.cuda_available && hardwarePreference !== 'cpu'
+                          ? 'CUDA GPU'
+                          : 'CPU'}
+                      </span>
+                    </div>
+
+                    <div className="eta-metric-box">
+                      <span className="eta-metric-label">Overall Progress</span>
+                      <span className="eta-metric-value">
+                        {isUploading ? `${uploadProgress}%` : `${Math.round(jobStatus?.progress_percent || 0)}%`}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Overall Progress Bar */}
+                  <div className="progress-track" style={{ height: '8px', background: 'var(--surface-high)' }}>
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: isUploading
+                          ? `${uploadProgress}%`
+                          : jobStatus?.status === 'completed'
+                          ? '100%'
+                          : `${Math.min(Math.round(jobStatus?.progress_percent || 0), 100)}%`,
+                        background:
+                          jobStatus?.status === 'cancelled'
+                            ? 'var(--color-error)'
+                            : jobStatus?.status === 'completed'
+                            ? 'var(--color-success)'
+                            : 'var(--accent-primary)',
+                      }}
+                    />
+                  </div>
+
+                  {/* 7 Pipeline Stages Visualizer (Feature 2) */}
+                  <div className="pipeline-seven-stages">
+                    {PIPELINE_STAGES.map((stg) => {
+                      const isComplete = currentStepIndex > stg.step || jobStatus?.status === 'completed';
+                      const isActive = currentStepIndex === stg.step && jobStatus?.status !== 'completed' && jobStatus?.status !== 'cancelled';
+                      const isCancelled = jobStatus?.status === 'cancelled' && currentStepIndex === stg.step;
+
+                      return (
+                        <div
+                          key={stg.key}
+                          className={`pipeline-stage-cell ${isComplete ? 'completed' : ''} ${isActive ? 'active' : ''} ${isCancelled ? 'cancelled' : ''}`}
+                        >
+                          <span className="stage-step-num">Step {stg.step}</span>
+                          <span className="stage-step-label">{stg.label}</span>
+                          <span style={{ fontSize: '9px', color: 'var(--outline)' }}>
+                            {isComplete ? 'Done' : isActive ? 'Running…' : isCancelled ? 'Stopped' : 'Pending'}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Explanation note when fewer clips generated (Feature 1) */}
+                  {jobStatus?.status === 'completed' && (
+                    <div style={{ background: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '10px 14px', borderRadius: '8px', fontSize: '13px' }}>
+                      <strong>Job Summary:</strong>{' '}
+                      {jobStatus.completed_clips_count || candidatesData?.candidates?.length || 0} of {jobStatus.target_clip_count || targetClipCount} requested clips generated.
+                      {candidatesData?.explanation && (
+                        <span style={{ display: 'block', marginTop: '4px', color: 'var(--text-secondary)', fontSize: '12px' }}>
+                          Note: {candidatesData.explanation}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Cancelled Banner */}
+                  {jobStatus?.status === 'cancelled' && (
+                    <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '10px 14px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px' }}>
+                      <strong>Job Cancelled:</strong> {jobStatus.cancellation_reason || 'Job execution was halted by user.'} Source media preserved.
                     </div>
                   )}
                 </section>
               )}
 
-              {/* 4. CANDIDATE CLIPS WORKSPACE ("Your Generated Clips") */}
+              {/* 4. CANDIDATE CLIPS WORKSPACE */}
               {candidatesData?.candidates && candidatesData.candidates.length > 0 && (
                 <section className="clips-workspace-section">
                   <div className="clips-workspace-header">
                     <div className="clips-title-group">
-                      <h2>Your Generated Clips</h2>
-                      <p>Ranked by viral potential, retention heuristics, and dynamic pacing score.</p>
+                      <h2>Your Generated Clips ({candidatesData.candidates.length} of {targetClipCount} Requested)</h2>
+                      <p>
+                        Rendered with actual keyframe thumbnails extracted from local MP4 exports.
+                      </p>
                     </div>
 
                     <div className="clips-filter-pills">
@@ -1447,19 +1837,29 @@ function App() {
                     </div>
                   </div>
 
-                  {/* 3D Candidate Cards Grid */}
+                  {/* Feature 4: Actual Frame Thumbnails Grid */}
                   <div className="clips-grid">
                     {filteredCandidates.map((cand, idx) => {
-                      const posterUrl = CLIP_POSTERS[idx % CLIP_POSTERS.length];
                       const score100 = Math.round(cand.score * 100);
-                      const tagLabel = idx === 0 ? 'VIRAL HOOK' : idx === 1 ? 'HIGH DENSITY' : 'STORY CLIMAX';
+                      const tagLabel = idx === 0 ? 'VIRAL HOOK' : idx === 1 ? 'HIGH DENSITY' : 'KEY MOMENT';
                       const heuristicIcon = idx === 0 ? '🔥' : idx === 1 ? '💡' : '📈';
+                      const actualThumbnailUrl = activeJobId
+                        ? getClipThumbnailUrl(activeJobId, cand.candidate_id, thumbnailVersion[cand.candidate_id])
+                        : null;
 
                       return (
                         <div key={cand.candidate_id} className="clip-card-3d">
                           {/* 9:16 Aspect Preview Frame */}
                           <div className="clip-preview-frame">
-                            <img src={posterUrl} alt={`Clip ${cand.candidate_id}`} className="clip-preview-img" />
+                            <img
+                              src={actualThumbnailUrl || NEUTRAL_THUMBNAIL_PLACEHOLDER}
+                              alt={`Clip ${cand.candidate_id}`}
+                              className="clip-preview-img"
+                              onError={(e) => {
+                                e.currentTarget.onerror = null;
+                                e.currentTarget.src = NEUTRAL_THUMBNAIL_PLACEHOLDER;
+                              }}
+                            />
                             <div className="clip-gradient-overlay" />
 
                             {/* Top Badges */}
@@ -1475,7 +1875,9 @@ function App() {
                             {/* Floating Dynamic Caption */}
                             <div className="clip-caption-float">
                               <div className="caption-pill-bubble">
-                                <span className="caption-word-highlight">"{cand.transcript_excerpt.slice(0, 32)}</span>
+                                <span className="caption-word-highlight">
+                                  "{cand.transcript_excerpt.slice(0, 32)}
+                                </span>
                                 <span>..."</span>
                               </div>
                             </div>
@@ -1502,8 +1904,8 @@ function App() {
                               <div className="clip-heuristic-pill">
                                 <span className="heuristic-icon">{heuristicIcon}</span>
                                 <span>
-                                  <strong>{cand.reasons?.[0]?.label || 'Strong Engagement'}:</strong>{' '}
-                                  {cand.reasons?.[0]?.detail || 'Dynamic opening hook and vocal energy cadence.'}
+                                  <strong>{cand.reasons?.[0]?.label || 'Retention Hook'}:</strong>{' '}
+                                  {cand.reasons?.[0]?.detail || 'Strong dynamic vocal energy and speech cadence.'}
                                 </span>
                               </div>
 
@@ -1512,14 +1914,35 @@ function App() {
                               </p>
                             </div>
 
-                            <div className="clip-actions-row">
+                            <div className="clip-actions-row" style={{ flexWrap: 'wrap' }}>
                               <button
                                 type="button"
                                 className="btn-clip-preview"
                                 onClick={() => handleOpenPreview(cand)}
+                                title="Preview rendered video"
                               >
                                 <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>visibility</span>
                                 <span>Preview</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                className="btn-clip-preview"
+                                onClick={() => handleOpenThumbnailEditor(cand)}
+                                title="Seek video & select or upload custom thumbnail frame"
+                              >
+                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>image</span>
+                                <span>Edit Thumbnail</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                className="btn-clip-preview"
+                                onClick={() => handleOpenStorageFolder('clip', activeProject?.project_id, activeJobId, cand.candidate_id)}
+                                title="Open this clip's directory in Windows File Explorer"
+                              >
+                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>folder_open</span>
+                                <span>Open Folder</span>
                               </button>
 
                               <a
@@ -1547,54 +1970,177 @@ function App() {
             </div>
           )}
 
-          {/* TAB 2: MY PROJECTS */}
+          {/* TAB 2: MY PROJECTS (Feature 5 & 8) */}
           {activeTab === 'projects' && (
             <div className="tab-view active" key="tab-projects">
               <div className="clips-workspace-header">
                 <div className="clips-title-group">
                   <h2>Local Video Projects</h2>
-                  <p>Workspaces saved on your machine in local SQLite database.</p>
+                  <p>Organized workspaces with project-specific media, clips, and SQLite persistence.</p>
+                </div>
+
+                <div style={{ display: 'flex', gap: '10px' }}>
+                  <button
+                    type="button"
+                    className="btn-fetch-stream"
+                    onClick={() => {
+                      setNewProjectName('');
+                      setNewProjectHardware(hardwarePreference);
+                      setShowNewProjectModal(true);
+                    }}
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>add</span>
+                    <span>New Project</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-file-subtle"
+                    onClick={() => handleOpenStorageFolder('downloads')}
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>folder_open</span>
+                    <span>Downloads Folder</span>
+                  </button>
                 </div>
               </div>
 
-              {activeJobId ? (
-                <div className="recent-project-card-tactile">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <h3 style={{ fontSize: '16px', fontWeight: 600 }}>
-                      {selectedFile?.name || urlInput || activeJobId}
-                    </h3>
-                    <span className="badge-ready">ACTIVE</span>
-                  </div>
-                  <div style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                    <span>Job ID: {activeJobId}</span> • <span>Ratio: {selectedRatio}</span> • <span>Target: {selectedDuration}s</span>
-                  </div>
-                  <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                    <button
-                      type="button"
-                      className="btn-fetch-stream"
-                      onClick={() => setActiveTab('new')}
-                    >
-                      Open Active Workspace
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-file-subtle"
-                      onClick={handleReset}
-                    >
-                      Reset Project
-                    </button>
-                  </div>
+              {Array.isArray(projects) && projects.length > 0 ? (
+                <div className="projects-grid">
+                  {projects.map((proj) => {
+                    const isActive = activeProject?.project_id === proj.project_id;
+                    return (
+                      <div
+                        key={proj.project_id}
+                        className={`project-item-card ${isActive ? 'active-project-card' : ''}`}
+                      >
+                        <div className="project-card-header">
+                          <span className="project-card-name">{proj.name}</span>
+                          {isActive && <span className="badge-ready">ACTIVE</span>}
+                        </div>
+
+                        <div className="project-meta-table">
+                          <div>
+                            <strong>ID:</strong> <code>{proj.project_id}</code>
+                          </div>
+                          <div>
+                            <strong>Hardware:</strong> {(proj.hardware_preference || 'auto').toUpperCase()}
+                          </div>
+                          <div>
+                            <strong>Clips Count:</strong> {proj.clip_count || 0}
+                          </div>
+                          <div>
+                            <strong>Created:</strong> {proj.created_at ? new Date(proj.created_at).toLocaleDateString() : '--'}
+                          </div>
+                          <div style={{ wordBreak: 'break-all', fontSize: '11px', color: 'var(--outline)' }}>
+                            <strong>Location:</strong> {proj.folder_path || proj.project_dir || `Projects\\${proj.project_id}`}
+                          </div>
+                        </div>
+
+                        <div className="project-card-actions">
+                          {!isActive && (
+                            <button
+                              type="button"
+                              className="btn-project-action"
+                              onClick={() => {
+                                selectProject(proj);
+                                setActiveTab('new');
+                              }}
+                            >
+                              <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>check</span>
+                              <span>Set Active</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-project-action"
+                            onClick={() => handleOpenStorageFolder('project', proj.project_id)}
+                            title="Open project folder in Windows Explorer"
+                          >
+                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>folder_open</span>
+                            <span>Explorer</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-project-action"
+                            onClick={() => handleOpenStorageFolder('sources', proj.project_id)}
+                            title="Open project sources directory"
+                          >
+                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>video_library</span>
+                            <span>Sources</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-project-action"
+                            onClick={() => handleOpenStorageFolder('clips', proj.project_id)}
+                            title="Open project clips directory"
+                          >
+                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>movie</span>
+                            <span>Clips</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-project-action"
+                            onClick={() => handleOpenStorageFolder('thumbnails', proj.project_id)}
+                            title="Open project thumbnails directory"
+                          >
+                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>image</span>
+                            <span>Thumbs</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-project-action"
+                            onClick={() => {
+                              setProjectToRename(proj);
+                              setRenameInput(proj.name);
+                              setShowRenameModal(true);
+                            }}
+                          >
+                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>edit</span>
+                            <span>Rename</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-project-action"
+                            onClick={() => {
+                              setProjectToEdit(proj);
+                              setEditProjectName(proj.name);
+                              setEditProjectHardware(proj.hardware_preference || 'auto');
+                              setShowEditSettingsModal(true);
+                            }}
+                          >
+                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>settings</span>
+                            <span>Settings</span>
+                          </button>
+                          {Array.isArray(projects) && projects.length > 1 && (
+                            <button
+                              type="button"
+                              className="btn-project-action danger"
+                              onClick={() => {
+                                setProjectToDelete(proj);
+                                setShowDeleteModal(true);
+                              }}
+                            >
+                              <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>delete</span>
+                              <span>Delete</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : (
                 <div style={{ padding: '40px', textAlign: 'center', background: 'var(--surface-low)', borderRadius: '12px', border: '1px dashed var(--border-rim)' }}>
-                  <p style={{ color: 'var(--text-secondary)' }}>No active video project yet. Click below to start clipping.</p>
+                  <p style={{ color: 'var(--text-secondary)' }}>No projects found. Create your first project to get started.</p>
                   <button
                     type="button"
                     className="btn-fetch-stream"
                     style={{ marginTop: '14px' }}
-                    onClick={() => setActiveTab('new')}
+                    onClick={() => {
+                      setNewProjectName('My First Video');
+                      setShowNewProjectModal(true);
+                    }}
                   >
-                    Start New Project
+                    Create New Project
                   </button>
                 </div>
               )}
@@ -1607,27 +2153,35 @@ function App() {
               <div className="clips-workspace-header">
                 <div className="clips-title-group">
                   <h2>System Diagnostics & Hardware</h2>
-                  <p>Local runtime configuration, media tools, and speech engine status.</p>
+                  <p>Local runtime configuration, hardware inference capabilities, and storage paths.</p>
                 </div>
               </div>
 
               <div className="settings-grid-tactile">
+                {/* Speech Engine */}
                 <div className="settings-card-tactile">
-                  <h3 className="settings-card-title">🎙️ Speech Engine</h3>
+                  <h3 className="settings-card-title">🎙️ Speech Engine & Inference</h3>
                   <div className="settings-row">
                     <span>Model:</span>
-                    <span className="settings-value">{healthStatus?.transcription_model || 'small'}</span>
+                    <span className="settings-value">{hardwareInfo?.transcription_model || 'small'}</span>
                   </div>
                   <div className="settings-row">
-                    <span>Engine Type:</span>
-                    <span className="settings-value">faster-whisper (CPU int8)</span>
+                    <span>Engine:</span>
+                    <span className="settings-value">faster-whisper (CTranslate2)</span>
                   </div>
                   <div className="settings-row">
-                    <span>Weights:</span>
-                    <span className="settings-value pass">Cached in data/models/</span>
+                    <span>CUDA Acceleration:</span>
+                    <span className={`settings-value ${hardwareInfo?.cuda_available ? 'pass' : 'fail'}`}>
+                      {hardwareInfo?.cuda_available ? 'Enabled (float16)' : 'CPU Fallback'}
+                    </span>
+                  </div>
+                  <div className="settings-row">
+                    <span>Detected Hardware:</span>
+                    <span className="settings-value pass">{hardwareInfo?.detected_device || 'CPU'}</span>
                   </div>
                 </div>
 
+                {/* Video Processing */}
                 <div className="settings-card-tactile">
                   <h3 className="settings-card-title">🎞️ Video Processing</h3>
                   <div className="settings-row">
@@ -1643,11 +2197,16 @@ function App() {
                     </span>
                   </div>
                   <div className="settings-row">
-                    <span>Encoders:</span>
-                    <span className="settings-value">libx264, aac</span>
+                    <span>Thumbnails:</span>
+                    <span className="settings-value pass">FFmpeg Frame Extractor (Active)</span>
+                  </div>
+                  <div className="settings-row">
+                    <span>Max Clips Limit:</span>
+                    <span className="settings-value">30 clips per job</span>
                   </div>
                 </div>
 
+                {/* Storage & Privacy */}
                 <div className="settings-card-tactile">
                   <h3 className="settings-card-title">💾 Storage & Privacy</h3>
                   <div className="settings-row">
@@ -1655,31 +2214,50 @@ function App() {
                     <span className="settings-value">data/clipper.db</span>
                   </div>
                   <div className="settings-row">
-                    <span>Binding:</span>
-                    <span className="settings-value">127.0.0.1 (Localhost Only)</span>
+                    <span>Downloads Folder:</span>
+                    <span className="settings-value">Videos\Clipper AI\Downloaded videos\</span>
+                  </div>
+                  <div className="settings-row">
+                    <span>Projects Folder:</span>
+                    <span className="settings-value">Videos\Clipper AI\Projects\</span>
                   </div>
                   <div className="settings-row">
                     <span>Cloud Egress:</span>
-                    <span className="settings-value pass">0 bytes sent</span>
+                    <span className="settings-value pass">0 bytes (100% Local)</span>
                   </div>
                 </div>
               </div>
 
-              <button
-                type="button"
-                className="btn-fetch-stream"
-                style={{ width: 'fit-content', marginTop: '16px' }}
-                onClick={checkHealth}
-                disabled={healthLoading}
-              >
-                {healthLoading ? 'Checking...' : '🔄 Re-check Health'}
-              </button>
+              <div style={{ display: 'flex', gap: '12px', marginTop: '20px' }}>
+                <button
+                  type="button"
+                  className="btn-fetch-stream"
+                  onClick={checkHealth}
+                  disabled={healthLoading}
+                >
+                  {healthLoading ? 'Checking...' : '🔄 Re-check Hardware Diagnostics'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-file-subtle"
+                  onClick={() => handleOpenStorageFolder('downloads')}
+                >
+                  Open Downloads Folder
+                </button>
+                <button
+                  type="button"
+                  className="btn-file-subtle"
+                  onClick={() => handleOpenStorageFolder('projects_root')}
+                >
+                  Open Projects Folder
+                </button>
+              </div>
             </div>
           )}
         </div>
       </main>
 
-      {/* 5. INTEGRATED 3D PREVIEW MODAL (Section 5 from Stitch) */}
+      {/* 5. 3D PREVIEW MODAL */}
       {previewModalClip && (
         <div
           className="preview-modal-backdrop-tactile"
@@ -1690,7 +2268,6 @@ function App() {
           }}
         >
           <div className="preview-modal-dialog-tactile">
-            {/* Modal Header */}
             <header className="modal-header-tactile">
               <div className="modal-header-left">
                 <div className="modal-icon-badge">
@@ -1729,18 +2306,14 @@ function App() {
               </div>
             </header>
 
-            {/* Modal Body (2 Panes: Video Monitor & Subtitle Fine-Tuning) */}
             <div className="modal-body-tactile">
-              {/* Left: Video Column (5 cols) */}
+              {/* Left Video Column */}
               <div className="modal-video-column">
                 <div className={`modal-video-monitor aspect-${modalRatio.replace(':', '-')}`}>
                   {previewVideoLoading && (
                     <div className="video-loading-screen">
                       <div className="video-spinner" />
-                      <span>Rendering and streaming with FFmpeg...</span>
-                      <span style={{ fontSize: '11px', color: 'var(--outline)' }}>
-                        Burning captions & formatting {modalRatio} on demand
-                      </span>
+                      <span>Streaming MP4 with FFmpeg...</span>
                     </div>
                   )}
 
@@ -1767,6 +2340,7 @@ function App() {
                     controls
                     autoPlay
                     playsInline
+                    poster={getClipThumbnailUrl(activeJobId, previewModalClip.candidate_id, thumbnailVersion[previewModalClip.candidate_id])}
                     src={getClipStreamUrl(
                       activeJobId,
                       previewModalClip.candidate_id,
@@ -1783,7 +2357,7 @@ function App() {
                 </div>
               </div>
 
-              {/* Right: Caption & Inspector Column (7 cols) */}
+              {/* Right Details Column */}
               <div className="modal-inspector-column">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
                   <div className="inspector-caption-header">
@@ -1791,12 +2365,11 @@ function App() {
                       <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '18px' }}>
                         subtitles
                       </span>
-                      <span>Time-Synced Caption Words</span>
+                      <span>Time-Synced Subtitles</span>
                     </div>
-                    <span className="inspector-sync-badge">WHISPER SYNC ±12ms</span>
+                    <span className="inspector-sync-badge">WHISPER SYNC</span>
                   </div>
 
-                  {/* Word Tokens List */}
                   <div className="word-tokens-list">
                     <div className="word-token-row active">
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -1805,46 +2378,13 @@ function App() {
                       </div>
                       <span className="word-token-conf">100% conf</span>
                     </div>
-                    {transcriptData?.segments?.slice(0, 4).map((seg, sIdx) => (
-                      <div key={sIdx} className="word-token-row">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span className="word-token-time">[{formatTimeOnly(seg.start)}]</span>
-                          <span>"{seg.text}"</span>
-                        </div>
-                        <span className="word-token-conf">99% conf</span>
-                      </div>
-                    ))}
-                  </div>
-
-                  {/* Caption Styling Toggles */}
-                  <div className="caption-styling-grid">
-                    <div className="style-control-box">
-                      <span className="style-control-label">Highlight Color</span>
-                      <div className="color-circles-row">
-                        <div className="color-circle violet" title="Primary Violet" />
-                        <div className="color-circle emerald" title="Emerald" />
-                        <div className="color-circle coral" title="Coral" />
-                        <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', marginLeft: 'auto' }}>#8B5CF6</span>
-                      </div>
-                    </div>
-
-                    <div className="style-control-box">
-                      <span className="style-control-label">Font Size & Position</span>
-                      <div className="style-pos-box">
-                        <span>32px • Lower 1/3</span>
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px', color: 'var(--outline)' }}>
-                          tune
-                        </span>
-                      </div>
-                    </div>
                   </div>
                 </div>
 
-                {/* Modal Footer */}
                 <footer className="modal-footer-tactile">
                   <div className="encoder-status-row">
                     <span className="material-symbols-outlined">memory</span>
-                    <span>Hardware H.264 Encoder Ready</span>
+                    <span>H.264 Local Render Ready</span>
                   </div>
 
                   <div className="modal-action-btns">
@@ -1853,7 +2393,7 @@ function App() {
                       className="btn-modal-cancel"
                       onClick={handleClosePreview}
                     >
-                      Cancel
+                      Close
                     </button>
                     <a
                       href={getClipDownloadUrl(
@@ -1874,6 +2414,565 @@ function App() {
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Feature 3: Job Cancellation Confirmation Modal */}
+      {showCancelConfirmModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom">
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--color-error)' }}>warning</span>
+              <span>Cancel Video Processing?</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              Are you sure you want to cancel the active video job?
+              Any background FFmpeg or transcription processes will be stopped immediately. Source media files will be safely preserved.
+            </p>
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowCancelConfirmModal(false)}
+              >
+                Continue Processing
+              </button>
+              <button
+                type="button"
+                className="btn-cancel-job"
+                onClick={handleConfirmCancel}
+              >
+                Yes, Cancel Job
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Feature 5: New Project Modal */}
+      {showNewProjectModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <form className="modal-card-custom" onSubmit={handleCreateProjectSubmit}>
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>add_circle</span>
+              <span>Create New Project</span>
+            </h3>
+
+            <div className="modal-field-group">
+              <label className="modal-field-label">Project Name</label>
+              <input
+                type="text"
+                className="modal-input"
+                placeholder="e.g. Podcast Episode 42"
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+                autoFocus
+                required
+              />
+            </div>
+
+            <div className="modal-field-group">
+              <label className="modal-field-label">Hardware Preference</label>
+              <div className="hardware-selector-row">
+                {HARDWARE_MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`btn-hardware-pill ${newProjectHardware === m.id ? 'active' : ''}`}
+                    onClick={() => setNewProjectHardware(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowNewProjectModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-fetch-stream"
+                disabled={!newProjectName.trim()}
+              >
+                Create Project
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Feature 9: Select or Create Project Modal (Prompt before clipping) */}
+      {showSelectProjectModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom">
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>folder_special</span>
+              <span>Select Project for Clipping</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+              A project workspace is required to keep your sources, clips, and thumbnails organized locally.
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '200px', overflowY: 'auto' }}>
+              {Array.isArray(projects) && projects.length > 0 ? (
+                projects.map((p) => (
+                  <button
+                    key={p.project_id}
+                    type="button"
+                    className={`btn-file-subtle ${activeProject?.project_id === p.project_id ? 'active' : ''}`}
+                    style={{ textAlign: 'left', padding: '10px' }}
+                    onClick={() => {
+                      selectProject(p);
+                      setShowSelectProjectModal(false);
+                    }}
+                  >
+                    <strong>{p.name}</strong> ({p.project_id})
+                  </button>
+                ))
+              ) : (
+                <p style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+                  No projects available. Please create one to continue.
+                </p>
+              )}
+            </div>
+
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-fetch-stream"
+                onClick={() => {
+                  setShowSelectProjectModal(false);
+                  setNewProjectName('');
+                  setShowNewProjectModal(true);
+                }}
+              >
+                + Create New Project
+              </button>
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowSelectProjectModal(false)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rename Project Modal */}
+      {showRenameModal && projectToRename && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <form className="modal-card-custom" onSubmit={handleRenameSubmit}>
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>edit</span>
+              <span>Rename Project</span>
+            </h3>
+
+            <div className="modal-field-group">
+              <label className="modal-field-label">New Display Name</label>
+              <input
+                type="text"
+                className="modal-input"
+                value={renameInput}
+                onChange={(e) => setRenameInput(e.target.value)}
+                autoFocus
+                required
+              />
+            </div>
+
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => {
+                  setShowRenameModal(false);
+                  setProjectToRename(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-fetch-stream"
+                disabled={!renameInput.trim()}
+              >
+                Save Name
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Project Settings Modal */}
+      {showEditSettingsModal && projectToEdit && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <form className="modal-card-custom" onSubmit={handleEditSettingsSubmit}>
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>settings</span>
+              <span>Edit Project Settings</span>
+            </h3>
+
+            <div className="modal-field-group">
+              <label className="modal-field-label">Project Name</label>
+              <input
+                type="text"
+                className="modal-input"
+                value={editProjectName}
+                onChange={(e) => setEditProjectName(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="modal-field-group">
+              <label className="modal-field-label">Preferred Hardware</label>
+              <div className="hardware-selector-row">
+                {HARDWARE_MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`btn-hardware-pill ${editProjectHardware === m.id ? 'active' : ''}`}
+                    onClick={() => setEditProjectHardware(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => {
+                  setShowEditSettingsModal(false);
+                  setProjectToEdit(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-fetch-stream"
+              >
+                Update Settings
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Delete Project Confirmation Modal */}
+      {showDeleteModal && projectToDelete && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom">
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--color-error)' }}>delete_forever</span>
+              <span>Delete Project "{projectToDelete.name}"?</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              This will remove the project from SQLite and safely delete its local project folder (
+              <code>{projectToDelete.project_dir || projectToDelete.project_id}</code>).
+              This action cannot be undone.
+            </p>
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => {
+                  setShowDeleteModal(false);
+                  setProjectToDelete(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-cancel-job"
+                onClick={handleDeleteSubmit}
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 6. Custom Thumbnail Editor Modal (Feature B) */}
+      {thumbnailModalClip && (
+        <div
+          className="preview-modal-backdrop-tactile"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) handleCloseThumbnailEditor();
+          }}
+        >
+          <div className="thumbnail-editor-dialog">
+            <header className="modal-header-tactile">
+              <div className="modal-header-left">
+                <div className="modal-icon-badge" style={{ background: 'rgba(99, 102, 241, 0.2)' }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--primary)' }}>image</span>
+                </div>
+                <div className="modal-title-group">
+                  <h3>Edit Clip Thumbnail — {thumbnailModalClip.candidate_id}</h3>
+                  <span className="modal-subtitle-mono">
+                    Scrub video & capture exact frame • Original MP4 remains untouched
+                  </span>
+                </div>
+              </div>
+
+              <div className="modal-header-right">
+                <button
+                  type="button"
+                  className="btn-modal-close"
+                  onClick={handleCloseThumbnailEditor}
+                  aria-label="Close Thumbnail Editor"
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>close</span>
+                </button>
+              </div>
+            </header>
+
+            <div className="thumbnail-editor-body">
+              {/* Left Column: Video Scrubber */}
+              <div className="thumbnail-video-container">
+                <div className="thumbnail-preview-player-box">
+                  <video
+                    ref={thumbVideoRef}
+                    className="thumbnail-native-video"
+                    src={getClipStreamUrl(
+                      activeJobId,
+                      thumbnailModalClip.candidate_id,
+                      thumbnailModalClip.aspect_ratio || selectedRatio,
+                      selectedCaptionStyle.toLowerCase()
+                    )}
+                    playsInline
+                    controls
+                    onTimeUpdate={() => {
+                      if (thumbVideoRef.current) {
+                        setThumbnailTimestamp(thumbVideoRef.current.currentTime);
+                      }
+                    }}
+                  />
+                </div>
+
+                {/* Scrubber & Controls */}
+                <div className="thumbnail-scrubber-controls">
+                  <div className="thumbnail-slider-row">
+                    <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Seek:</span>
+                    <input
+                      type="range"
+                      className="thumbnail-slider"
+                      min={0}
+                      max={thumbnailModalClip.duration_seconds || 60}
+                      step={0.05}
+                      value={thumbnailTimestamp}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        setThumbnailTimestamp(val);
+                        if (thumbVideoRef.current) {
+                          thumbVideoRef.current.currentTime = val;
+                        }
+                      }}
+                    />
+                    <span className="thumbnail-time-badge">
+                      {thumbnailTimestamp.toFixed(2)}s / {(thumbnailModalClip.duration_seconds || 0).toFixed(1)}s
+                    </span>
+                  </div>
+
+                  {/* Frame stepping buttons */}
+                  <div className="thumbnail-stepping-row">
+                    <button
+                      type="button"
+                      className="btn-thumbnail-step"
+                      onClick={() => handleStepThumbnailVideo(-1.0)}
+                      title="Jump backward 1.0 second"
+                    >
+                      « -1.0s
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-thumbnail-step"
+                      onClick={() => handleStepThumbnailVideo(-0.1)}
+                      title="Step backward 1 frame (~0.1s)"
+                    >
+                      ‹ -1 frame
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-thumbnail-step"
+                      onClick={() => {
+                        if (thumbVideoRef.current) {
+                          if (thumbVideoRef.current.paused) {
+                            thumbVideoRef.current.play();
+                          } else {
+                            thumbVideoRef.current.pause();
+                          }
+                        }
+                      }}
+                      title="Play/Pause clip"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>play_pause</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-thumbnail-step"
+                      onClick={() => handleStepThumbnailVideo(0.1)}
+                      title="Step forward 1 frame (~0.1s)"
+                    >
+                      +1 frame ›
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-thumbnail-step"
+                      onClick={() => handleStepThumbnailVideo(1.0)}
+                      title="Jump forward 1.0 second"
+                    >
+                      +1.0s »
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Column: Status & Actions */}
+              <div className="thumbnail-sidebar-panel">
+                <div className="thumbnail-status-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 600 }}>Current Thumbnail</span>
+                    {thumbnailStatus?.is_custom ? (
+                      <span className="thumbnail-badge-pill custom">🎨 CUSTOM FRAME</span>
+                    ) : (
+                      <span className="thumbnail-badge-pill auto">🤖 AUTO KEYFRAME</span>
+                    )}
+                  </div>
+
+                  <div className="thumbnail-current-preview-box">
+                    <img
+                      src={getClipThumbnailUrl(activeJobId, thumbnailModalClip.candidate_id, thumbnailVersion[thumbnailModalClip.candidate_id] || 1)}
+                      alt="Thumbnail preview"
+                      className="thumbnail-current-preview-img"
+                      onError={(e) => {
+                        e.currentTarget.onerror = null;
+                        e.currentTarget.src = NEUTRAL_THUMBNAIL_PLACEHOLDER;
+                      }}
+                    />
+                  </div>
+
+                  {thumbnailActionSuccess && (
+                    <div style={{ padding: '8px 12px', background: 'rgba(34, 197, 94, 0.15)', color: '#4ADE80', borderRadius: '6px', fontSize: '12px', border: '1px solid rgba(34, 197, 94, 0.3)' }}>
+                      ✓ {thumbnailActionSuccess}
+                    </div>
+                  )}
+
+                  {thumbnailActionError && (
+                    <div style={{ padding: '8px 12px', background: 'rgba(239, 68, 68, 0.15)', color: '#F87171', borderRadius: '6px', fontSize: '12px', border: '1px solid rgba(239, 68, 68, 0.3)' }}>
+                      ⚠️ {thumbnailActionError}
+                    </div>
+                  )}
+
+                  <div className="thumbnail-action-buttons">
+                    <button
+                      type="button"
+                      className="btn-capture-frame"
+                      disabled={thumbnailActionLoading === 'saving'}
+                      onClick={handleSaveCustomThumbnail}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>photo_camera</span>
+                      <span>{thumbnailActionLoading === 'saving' ? 'Capturing...' : `Capture Frame (${thumbnailTimestamp.toFixed(2)}s)`}</span>
+                    </button>
+
+                    <label className="btn-thumbnail-secondary" style={{ cursor: 'pointer', margin: 0 }}>
+                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>upload</span>
+                      <span>{thumbnailActionLoading === 'uploading' ? 'Uploading...' : 'Upload Image (JPG/PNG)'}</span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        style={{ display: 'none' }}
+                        onChange={handleUploadCustomThumbnail}
+                        disabled={thumbnailActionLoading}
+                      />
+                    </label>
+
+                    <button
+                      type="button"
+                      className="btn-thumbnail-secondary"
+                      disabled={thumbnailActionLoading === 'resetting'}
+                      onClick={() => handleResetThumbnail(thumbnailModalClip.candidate_id)}
+                      title="Reset back to automatically detected representative frame"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>restart_alt</span>
+                      <span>{thumbnailActionLoading === 'resetting' ? 'Resetting...' : 'Reset to Auto Keyframe'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-thumbnail-secondary"
+                      disabled={thumbnailActionLoading === 'regenerating'}
+                      onClick={() => handleRegenerateThumbnail(thumbnailModalClip.candidate_id)}
+                      title="Re-run representative keyframe extraction with black-frame avoidance"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>refresh</span>
+                      <span>{thumbnailActionLoading === 'regenerating' ? 'Regenerating...' : 'Regenerate Frame'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Explorer Error & Clipboard Fallback Modal (Feature C) */}
+      {explorerError && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom" style={{ maxWidth: '480px' }}>
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--color-warning, #f59e0b)' }}>folder_special</span>
+              <span>Windows Explorer Launch Notice</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {explorerError.message}
+            </p>
+            {explorerError.path && (
+              <div style={{ background: 'var(--surface-lowest)', padding: '10px 14px', borderRadius: '6px', border: '1px solid var(--border-rim)', fontSize: '12px', fontFamily: 'var(--font-mono, monospace)', color: 'var(--text-primary)', wordBreak: 'break-all', margin: '8px 0' }}>
+                {explorerError.path}
+              </div>
+            )}
+            <div className="modal-btn-row">
+              {explorerError.path && (
+                <button
+                  type="button"
+                  className="btn-fetch-stream"
+                  onClick={() => handleCopyFolderToClipboard(explorerError.path)}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>content_copy</span>
+                  <span>Copy Path</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setExplorerError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Explorer Notification Toast */}
+      {explorerToast && (
+        <div className="explorer-toast-pill">
+          <span className="material-symbols-outlined" style={{ color: 'var(--primary)', fontSize: '18px' }}>check_circle</span>
+          <span>{explorerToast}</span>
         </div>
       )}
     </div>

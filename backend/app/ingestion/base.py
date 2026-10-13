@@ -47,6 +47,29 @@ class IngestResult:
     source_url: Optional[str] = None
     cleanup_needed: bool = True
 
+    def __post_init__(self):
+        if not isinstance(self.local_path, Path):
+            self.local_path = Path(self.local_path)
+        self.local_path = self.local_path.resolve()
+        if self.local_path.is_dir():
+            raise IngestionError(
+                "INVALID_MEDIA_PATH",
+                f"Ingestion result path is a directory, not a media file: '{self.local_path}'.",
+                "Ensure media downloader outputs a concrete media file, not a folder path.",
+            )
+        if not self.local_path.exists():
+            raise IngestionError(
+                "FILE_NOT_FOUND",
+                f"Ingestion result file does not exist on disk: '{self.local_path}'.",
+                "Check that download completed successfully and target file is present.",
+            )
+        if not self.local_path.is_file():
+            raise IngestionError(
+                "INVALID_MEDIA_PATH",
+                f"Ingestion result path is not a regular file: '{self.local_path}'.",
+                "Ensure the downloaded target is a regular file.",
+            )
+
 
 def check_disk_space(
     dest_dir: Path, required_bytes: int = 0, min_free_mb: Optional[int] = None

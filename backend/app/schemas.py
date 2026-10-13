@@ -1,4 +1,4 @@
-from typing import Optional, List, Union, Dict, Any
+from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field
 
 
@@ -51,10 +51,14 @@ class JobCreateResponse(BaseModel):
     job_id: str = Field(description="Unique identifier for the created job")
     status: str = Field(description="Initial job status: queued, validating, or downloading")
     message: str = Field(description="Status description message")
+    project_id: Optional[str] = Field(default=None, description="Associated project ID")
 
 
 class JobFromUrlRequest(BaseModel):
     url: str = Field(description="Direct video URL to import (HTTP or HTTPS)")
+    project_id: Optional[str] = Field(default=None, description="Target project ID")
+    target_clip_count: Optional[int] = Field(default=3, ge=1, le=30, description="Requested number of clips (1 to 30)")
+    hardware_preference: Optional[str] = Field(default="auto", description="Preferred hardware mode: auto, cpu, or gpu")
     durations: Optional[Union[List[int], str]] = Field(default=None, description="Target clip durations in seconds")
     aspect_ratio: Optional[str] = Field(default="9:16", description="Target aspect ratio: 9:16, 1:1, or 16:9")
     caption_style: Optional[str] = Field(default="clean", description="Caption style: clean, bold, minimal, or none")
@@ -82,6 +86,8 @@ class CandidateClip(BaseModel):
 class CandidateSummary(BaseModel):
     has_candidates: bool = Field(default=True, description="Indicates if candidate selection has completed")
     candidate_count: int = Field(description="Total number of candidates generated")
+    requested_clip_count: Optional[int] = Field(default=3, description="Requested number of clips")
+    explanation: Optional[str] = Field(default=None, description="Explanation of generated vs requested clip count")
     durations: List[int] = Field(description="Target durations covered")
     top_score: Optional[float] = Field(default=None, description="Highest candidate heuristic score")
     instructions_applied: bool = Field(default=False, description="Whether natural-language instructions were applied")
@@ -91,6 +97,9 @@ class CandidatesResponse(BaseModel):
     job_id: str = Field(description="Associated job ID")
     source_duration: float = Field(description="Total video duration in seconds")
     aspect_ratio: str = Field(description="Target aspect ratio")
+    requested_clip_count: Optional[int] = Field(default=3, description="Requested number of clips")
+    candidate_count: int = Field(description="Number of candidate clips")
+    explanation: Optional[str] = Field(default=None, description="Explanation of count generation")
     candidates: List[CandidateClip] = Field(description="Ranked candidate clips")
     instructions_summary: Optional[dict] = Field(default=None, description="Summary of interpreted instructions and preferences")
     created_at: str = Field(description="ISO 8601 generation timestamp")
@@ -98,15 +107,27 @@ class CandidatesResponse(BaseModel):
 
 class JobStatusResponse(BaseModel):
     job_id: str = Field(description="Unique identifier for the job")
+    project_id: Optional[str] = Field(default=None, description="Associated project ID")
     status: str = Field(description="Current status: queued, validating, downloading, transcribing, selecting, completed, failed, cancelled")
     stage: str = Field(description="Current human-readable processing stage")
-    progress: Optional[float] = Field(default=None, description="Measured progress percentage (0.0 to 1.0) or null")
+    stage_index: Optional[int] = Field(default=None, description="Current stage index (1 to 7)")
+    total_stages: int = Field(default=7, description="Total pipeline stages")
+    stage_progress: Optional[float] = Field(default=None, description="Progress within current stage (0 to 100%)")
+    progress: Optional[float] = Field(default=None, description="Measured overall progress percentage (0.0 to 1.0) or null")
+    elapsed_seconds: Optional[float] = Field(default=None, description="Elapsed wall-clock processing time in seconds")
+    eta_seconds: Optional[float] = Field(default=None, description="Estimated remaining seconds or null if calculating")
     message: str = Field(description="Status description")
     original_filename: str = Field(description="Display filename of the uploaded video")
     durations: List[int] = Field(description="Selected clip durations")
     aspect_ratio: str = Field(description="Target aspect ratio")
     caption_style: str = Field(description="Selected subtitle/caption preset")
     instructions: Optional[str] = Field(default=None, description="User instruction prompt")
+    target_clip_count: int = Field(default=3, description="Target requested number of clips")
+    completed_clips_count: int = Field(default=0, description="Completed rendered clips count")
+    hardware_mode: str = Field(default="cpu", description="Configured hardware mode: auto, cpu, or gpu")
+    actual_device: str = Field(default="cpu", description="Actual runtime device: cpu or cuda")
+    actual_compute_type: str = Field(default="int8", description="Actual compute quantization type")
+    cancellation_reason: Optional[str] = Field(default=None, description="Cancellation reason if cancelled")
     metadata: Optional[VideoMetadata] = Field(default=None, description="Probed video stream metadata")
     transcript: Optional[TranscriptSummary] = Field(default=None, description="Summary of generated transcript if available")
     candidates: Optional[CandidateSummary] = Field(default=None, description="Summary of generated candidates if available")
@@ -129,6 +150,7 @@ class RenderedClipItem(BaseModel):
     score_reasons: List[str] = Field(description="Score reasons")
     preview_url: str = Field(description="Streaming preview endpoint URL")
     download_url: str = Field(description="Direct download endpoint URL")
+    thumbnail_url: Optional[str] = Field(default=None, description="Actual extracted JPEG thumbnail endpoint URL")
     is_rendered: bool = Field(default=False, description="Whether the clip has already been rendered on disk")
 
 
@@ -143,19 +165,133 @@ class YouTubeInspectRequest(BaseModel):
 
 
 class YouTubeMetadataResponse(BaseModel):
-    is_youtube: bool = Field(description="Whether the URL belongs to YouTube")
-    video_id: Optional[str] = Field(default=None, description="11-character YouTube video ID")
-    canonical_url: Optional[str] = Field(default=None, description="Canonical watch URL")
-    has_metadata: bool = Field(default=False, description="Whether public metadata was successfully fetched")
+    is_youtube: bool = Field(default=True, description="Whether the URL is a recognized YouTube video")
+    video_id: str = Field(description="Standard 11-character YouTube video ID")
     title: Optional[str] = Field(default=None, description="Video title")
-    author_name: Optional[str] = Field(default=None, description="Video author / channel name")
-    author_url: Optional[str] = Field(default=None, description="Channel URL")
-    thumbnail_url: Optional[str] = Field(default=None, description="Video thumbnail image URL")
+    author_name: Optional[str] = Field(default=None, description="Channel / uploader name")
     duration_seconds: Optional[float] = Field(default=None, description="Video duration in seconds if available")
+    thumbnail_url: Optional[str] = Field(default=None, description="Thumbnail URL")
+    aspect_ratio: Optional[str] = Field(default=None, description="Detected aspect ratio: 9:16 (Shorts) or 16:9")
+    is_shorts: bool = Field(default=False, description="True if URL is a YouTube Shorts video")
     metadata_source: str = Field(default="none", description="Metadata source: data_api_v3, oembed, or none")
-    media_access_permitted: bool = Field(default=False, description="Whether raw media download is permitted by official YouTube APIs")
-    media_access_message: str = Field(description="Explanation of YouTube API and ToS media download restrictions")
-    supported_action: str = Field(default="authorized_upload", description="Actionable supported workflow recommendation")
-    guidance: str = Field(description="User guidance on how to process this video via authorized file upload")
-    error: Optional[str] = Field(default=None, description="Error detail if metadata lookup was unsuccessful")
+    canonical_url: Optional[str] = Field(default=None)
+    has_metadata: bool = Field(default=True)
+    author_url: Optional[str] = Field(default=None)
+    media_access_permitted: bool = Field(default=False)
+    media_access_message: Optional[str] = Field(default=None)
+    supported_action: Optional[str] = Field(default=None)
+    guidance: Optional[str] = Field(default=None)
+    error: Optional[Dict[str, Any]] = Field(default=None)
+
+
+# ---------------------------------------------------------------------------
+# Phase 21 Project & Hardware Schemas
+# ---------------------------------------------------------------------------
+
+class ProjectCreate(BaseModel):
+    name: str = Field(description="User-defined project display name", min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=500)
+    hardware_preference: Optional[str] = Field(default="auto", description="Preferred hardware mode: auto, cpu, or gpu")
+    default_clip_count: Optional[int] = Field(default=3, ge=1, le=30, description="Default requested clip count (1-30)")
+    default_duration: Optional[int] = Field(default=30, description="Default clip duration in seconds")
+    default_aspect_ratio: Optional[str] = Field(default="9:16", description="Default aspect ratio")
+    default_caption_style: Optional[str] = Field(default="clean", description="Default caption style")
+
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=500)
+    hardware_preference: Optional[str] = Field(default=None, description="Hardware mode: auto, cpu, or gpu")
+    default_clip_count: Optional[int] = Field(default=None, ge=1, le=30)
+    default_duration: Optional[int] = Field(default=None)
+    default_aspect_ratio: Optional[str] = Field(default=None)
+    default_caption_style: Optional[str] = Field(default=None)
+
+
+class ProjectResponse(BaseModel):
+    project_id: str = Field(description="Stable internal project identifier")
+    name: str = Field(description="Project display name")
+    description: Optional[str] = Field(default=None)
+    folder_path: str = Field(description="Filesystem location under configured projects root")
+    hardware_preference: str = Field(default="auto")
+    default_clip_count: int = Field(default=3)
+    default_duration: int = Field(default=30)
+    default_aspect_ratio: str = Field(default="9:16")
+    default_caption_style: str = Field(default="clean")
+    source_media: List[Dict[str, Any]] = Field(default_factory=list)
+    jobs: Optional[List[Dict[str, Any]]] = Field(default=None)
+    job_count: Optional[int] = Field(default=0)
+    created_at: str
+    updated_at: str
+
+
+class ProjectListResponse(BaseModel):
+    projects: List[ProjectResponse]
+
+
+class HardwareInfoResponse(BaseModel):
+    gpu_detected: bool
+    gpu_name: str
+    cuda_device_count: int
+    ctranslate2_cuda_supported: bool
+    cuda_available: bool = Field(default=False, description="Whether CUDA execution is verified and usable")
+    detected_device: str = Field(default="CPU", description="Display name of detected hardware")
+    transcription_model: str = Field(default="faster-whisper", description="Model engine name")
+    supported_modes: List[str]
+    recommended_mode: str
+    active_device: str
+    active_compute_type: str
+    details: str
+
+
+class JobCancelResponse(BaseModel):
+    job_id: str
+    status: str
+    message: str
+    cancelled_at: str
+
+
+class OpenFolderRequest(BaseModel):
+    target_type: Optional[str] = Field(
+        default="downloads",
+        description="'downloads', 'projects', 'projects_root', 'project', 'clips', 'thumbnails', 'sources', or 'clip'",
+    )
+    project_id: Optional[str] = Field(default=None, description="Specific project ID when target_type is project or subfolder")
+    job_id: Optional[str] = Field(default=None, description="Specific job ID when target_type is clip")
+    clip_id: Optional[str] = Field(default=None, description="Specific clip ID when target_type is clip")
+    path: Optional[str] = Field(default=None, description="Specific filesystem path inside allowed roots")
+
+
+class OpenFolderResponse(BaseModel):
+    status: str
+    path: str
+    message: str
+
+
+class CustomThumbnailRequest(BaseModel):
+    timestamp_seconds: float = Field(..., ge=0.0, description="Exact seek position in seconds")
+
+
+class ThumbnailResponse(BaseModel):
+    status: str
+    job_id: str
+    clip_id: str
+    thumbnail_url: str
+    is_custom: bool = False
+    source_type: str = "auto"
+    timestamp_seconds: Optional[float] = None
+    message: str
+
+
+class ThumbnailStatusResponse(BaseModel):
+    job_id: str
+    clip_id: str
+    exists: bool
+    is_custom: bool = False
+    source_type: str = "auto"
+    timestamp_seconds: Optional[float] = None
+    thumbnail_url: Optional[str] = None
+    file_size_bytes: Optional[int] = None
+    updated_at: Optional[str] = None
+
 

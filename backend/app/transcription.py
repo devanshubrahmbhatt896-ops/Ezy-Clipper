@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,6 +25,7 @@ try:
 except ImportError:
     pass
 
+from app.cancellation import cancellation_registry, JobCancelledError, run_cancellable_subprocess
 from app.config import settings
 
 logger = logging.getLogger("clipper.transcription")
@@ -41,14 +43,25 @@ class TranscriptionError(Exception):
         self.action = action
 
 
-def get_whisper_model():
-    """Lazily load and cache the faster-whisper model instance."""
+def get_whisper_model(device: Optional[str] = None, compute_type: Optional[str] = None):
+    """Lazily load and cache the faster-whisper model instance for device/compute_type."""
     global _cached_model, _cached_model_key
+
+    target_device = (device or settings.WHISPER_DEVICE).strip().lower()
+    target_compute = (compute_type or settings.WHISPER_COMPUTE_TYPE).strip().lower()
+
+    # Guarantee CPU mode uses a supported CPU compute type and never invokes CUDA
+    if target_device == "cpu":
+        if target_compute not in ("int8", "float32", "int8_float32", "int16"):
+            target_compute = "int8"
+        cpu_threads = min(8, max(1, os.cpu_count() or 4))
+    else:
+        cpu_threads = 4
 
     model_key = (
         settings.WHISPER_MODEL,
-        settings.WHISPER_DEVICE,
-        settings.WHISPER_COMPUTE_TYPE,
+        target_device,
+        target_compute,
     )
 
     with _model_lock:
@@ -66,36 +79,48 @@ def get_whisper_model():
                 "Ensure faster-whisper is installed in the virtual environment.",
             )
 
+        t_load = time.monotonic()
         try:
             logger.info(
-                f"Loading faster-whisper model '{settings.WHISPER_MODEL}' on {settings.WHISPER_DEVICE} ({settings.WHISPER_COMPUTE_TYPE})..."
+                f"Loading faster-whisper model '{settings.WHISPER_MODEL}' on {target_device} ({target_compute})..."
             )
             model = WhisperModel(
                 model_size_or_path=settings.WHISPER_MODEL,
-                device=settings.WHISPER_DEVICE,
-                compute_type=settings.WHISPER_COMPUTE_TYPE,
+                device=target_device,
+                compute_type=target_compute,
                 download_root=str(settings.WHISPER_MODELS_DIR),
+                cpu_threads=cpu_threads,
             )
             _cached_model = model
             _cached_model_key = model_key
+            logger.info(
+                f"faster-whisper model '{settings.WHISPER_MODEL}' initialized successfully on {target_device} ({target_compute}) in {time.monotonic() - t_load:.2f}s."
+            )
             return _cached_model
         except Exception as exc:
             err_str = str(exc)
+            logger.error(f"Failed to initialize faster-whisper model on {target_device}: {exc}")
             if "download" in err_str.lower() or "connection" in err_str.lower():
                 raise TranscriptionError(
                     "MODEL_DOWNLOAD_FAILED",
                     f"Failed to download Whisper model '{settings.WHISPER_MODEL}': {exc}",
                     "Check your internet connection for the initial model download.",
                 )
+            if "cublas" in err_str.lower():
+                raise TranscriptionError(
+                    "CUDA_DLL_MISSING",
+                    f"NVIDIA CUDA runtime library cublas64_12.dll is not found: {exc}",
+                    "Switch to CPU mode or install CUDA 12 runtime.",
+                )
             raise TranscriptionError(
                 "MODEL_INIT_FAILED",
-                f"Failed to initialize Whisper model: {exc}",
+                f"Failed to initialize Whisper model on {target_device}: {exc}",
                 "Verify system memory and model configuration.",
             )
 
 
-def extract_audio_wav(video_path: Path, output_wav_path: Path):
-    """Extract a 16kHz mono PCM WAV file from video using FFmpeg."""
+def extract_audio_wav(video_path: Path, output_wav_path: Path, job_id: Optional[str] = None):
+    """Extract a 16kHz mono PCM WAV file from video using FFmpeg with cooperative cancellation."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise TranscriptionError(
@@ -116,13 +141,17 @@ def extract_audio_wav(video_path: Path, output_wav_path: Path):
     ]
 
     try:
-        res = subprocess.run(
+        res = run_cancellable_subprocess(
             cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=60,
+            job_id=job_id,
+            timeout=60.0,
             check=False,
+        )
+    except JobCancelledError:
+        raise TranscriptionError(
+            "JOB_CANCELLED",
+            "Audio extraction cancelled by user request.",
+            "Job processing has stopped.",
         )
     except subprocess.TimeoutExpired:
         raise TranscriptionError(
@@ -208,8 +237,13 @@ def transcribe_video_job(
     job_dir: Path,
     has_audio: bool = True,
     video_duration: Optional[float] = None,
+    device: Optional[str] = None,
+    compute_type: Optional[str] = None,
+    progress_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Run transcription on a video file and persist transcript.json."""
+    """Run transcription on a video file with cooperative cancellation, hardware selection, and segment progress."""
+    cancellation_registry.check_cancelled(job_id)
+
     if not has_audio:
         raise TranscriptionError(
             "NO_AUDIO_TRACK",
@@ -227,7 +261,14 @@ def transcribe_video_job(
     # 1. Extract audio to 16kHz WAV in job workspace
     temp_wav_path = job_dir / "temp_audio_16k.wav"
     try:
-        extract_audio_wav(video_path, temp_wav_path)
+        t_audio = time.monotonic()
+        logger.info(f"Extracting 16kHz audio for job {job_id} from {video_path.name}...")
+        extract_audio_wav(video_path, temp_wav_path, job_id=job_id)
+        audio_size = temp_wav_path.stat().st_size if temp_wav_path.exists() else 0
+        logger.info(
+            f"Audio extraction for job {job_id} completed in {time.monotonic() - t_audio:.2f}s (size: {audio_size:,} bytes)."
+        )
+        cancellation_registry.check_cancelled(job_id)
 
         if settings.MOCK_TRANSCRIPTION:
             # Deterministic mock inference for fast automated tests without external model downloads
@@ -257,6 +298,7 @@ def transcribe_video_job(
             curr_t = 0.0
             idx = 0
             while curr_t < dur:
+                cancellation_registry.check_cancelled(job_id)
                 seg_end = min(dur, round(curr_t + 3.0, 2))
                 if seg_end - curr_t < 0.4:
                     break
@@ -264,6 +306,8 @@ def transcribe_video_job(
                 idx += 1
                 raw_segments.append(MockSegment(start=round(curr_t, 2), end=seg_end, text=phrase))
                 curr_t = round(seg_end + 0.4, 2)
+                if progress_cb and dur > 0:
+                    progress_cb(min(100.0, (curr_t / dur) * 100.0))
 
             if not raw_segments:
                 raw_segments = [
@@ -275,17 +319,63 @@ def transcribe_video_job(
                 ]
             info = MockInfo()
         else:
-            # 2. Acquire model
-            model = get_whisper_model()
+            # 2. Acquire model for requested hardware device
+            t_model = time.monotonic()
+            logger.info(f"Acquiring Whisper model '{settings.WHISPER_MODEL}' on {device} ({compute_type}) for job {job_id}...")
+            model = get_whisper_model(device=device, compute_type=compute_type)
+            logger.info(f"Whisper model ready for job {job_id} (acquired in {time.monotonic() - t_model:.2f}s).")
+            cancellation_registry.check_cancelled(job_id)
 
-            # 3. Transcribe audio
-            segments_gen, info = model.transcribe(
-                str(temp_wav_path.resolve()),
-                beam_size=5,
-                word_timestamps=False,
-            )
+            # 3. Transcribe audio with segment-level cancellation and progress reporting
+            t_infer = time.monotonic()
+            logger.info(f"Starting faster-whisper speech transcription for job {job_id} on {device} ({compute_type})...")
+            try:
+                segments_gen, info = model.transcribe(
+                    str(temp_wav_path.resolve()),
+                    beam_size=5,
+                    word_timestamps=False,
+                )
 
-            raw_segments = list(segments_gen)
+                raw_segments = []
+                total_dur = float(video_duration or getattr(info, "duration", 0.0) or 1.0)
+                timeout_limit = max(300.0, total_dur * 5.0)
+
+                for seg in segments_gen:
+                    cancellation_registry.check_cancelled(job_id)
+                    if time.monotonic() - t_infer > timeout_limit:
+                        raise TranscriptionError(
+                            "TRANSCRIPTION_TIMEOUT",
+                            f"Transcription exceeded safety timeout limit ({timeout_limit:.0f}s).",
+                            "Try splitting the video or reducing target duration.",
+                        )
+                    raw_segments.append(seg)
+                    if progress_cb and total_dur > 0:
+                        pct = min(100.0, max(0.0, (float(getattr(seg, "end", 0.0)) / total_dur) * 100.0))
+                        progress_cb(pct)
+
+                logger.info(
+                    f"Speech transcription for job {job_id} completed successfully in {time.monotonic() - t_infer:.2f}s ({len(raw_segments)} segments)."
+                )
+            except JobCancelledError:
+                raise
+            except TranscriptionError:
+                raise
+            except Exception as exc:
+                err_msg = str(exc)
+                logger.error(f"Speech transcription failed on {device} for job {job_id}: {exc}")
+                if "cublas" in err_msg.lower():
+                    raise TranscriptionError(
+                        "CUDA_DLL_MISSING",
+                        f"NVIDIA CUDA runtime library cublas64_12.dll is not found: {exc}",
+                        "Switch to CPU mode or install CUDA 12 runtime.",
+                    )
+                raise TranscriptionError(
+                    "TRANSCRIPTION_FAILED",
+                    f"Transcription failed: {exc}",
+                    "Try again with CPU mode or verify audio stream.",
+                )
+
+        cancellation_registry.check_cancelled(job_id)
 
         # 4. Normalize & validate segments
         segments = validate_and_normalize_segments(raw_segments, video_duration)

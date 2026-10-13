@@ -1,13 +1,18 @@
+import asyncio
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 from fastapi import (
     BackgroundTasks,
@@ -21,9 +26,11 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
+from app.cancellation import cancellation_registry
 from app.config import settings
+from app.hardware import get_hardware_info_dict
 from app.jobs import (
     cleanup_job_workspace,
     get_job_dir,
@@ -31,19 +38,30 @@ from app.jobs import (
     process_job_pipeline,
 )
 from app.media import sanitize_filename
-from app.render import RenderError, render_candidate_clip
+from app.render import RenderError, find_source_video_path, render_candidate_clip
 from app.schemas import (
     CandidateClip,
     CandidateSummary,
     CandidatesResponse,
     ClipsListResponse,
+    CustomThumbnailRequest,
     ErrorDetail,
     ErrorResponse,
+    HardwareInfoResponse,
     HealthResponse,
+    JobCancelResponse,
     JobCreateResponse,
     JobFromUrlRequest,
     JobStatusResponse,
+    OpenFolderRequest,
+    OpenFolderResponse,
+    ProjectCreate,
+    ProjectListResponse,
+    ProjectResponse,
+    ProjectUpdate,
     RenderedClipItem,
+    ThumbnailResponse,
+    ThumbnailStatusResponse,
     TranscriptResponse,
     TranscriptSummary,
     VideoMetadata,
@@ -51,22 +69,40 @@ from app.schemas import (
     YouTubeMetadataResponse,
 )
 from app.storage import (
+    cancel_job_in_db,
     count_active_jobs,
     create_job,
+    create_project,
+    delete_project,
+    get_clip_thumbnail_record,
+    get_iso_now,
     get_job,
+    get_project,
     init_db,
+    is_safe_project_dir,
+    list_project_thumbnails,
+    list_projects,
     recover_interrupted_jobs,
+    save_clip_thumbnail_record,
+    update_project,
+)
+from app.thumbnails import (
+    convert_uploaded_image_to_thumbnail,
+    extract_clip_thumbnail,
+    extract_source_candidate_thumbnail,
 )
 from app.youtube import inspect_youtube_source, is_youtube_url
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize SQLite database on startup and recover any interrupted jobs
+    # Initialize SQLite database on startup, run migrations, and recover any interrupted jobs
     init_db()
     recover_interrupted_jobs()
     settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
     settings.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    settings.DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    settings.PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
     yield
 
 
@@ -82,7 +118,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(dict.fromkeys(settings.CORS_ORIGINS)),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -279,8 +315,60 @@ async def create_job_endpoint(
     aspect_ratio: Optional[str] = Form("9:16"),
     caption_style: Optional[str] = Form("clean"),
     instructions: Optional[str] = Form(None),
+    project_id: Optional[str] = Form(None),
+    target_clip_count: Optional[int] = Form(3),
+    hardware_preference: Optional[str] = Form("auto"),
 ):
     """Receive video file upload, stream to isolated workspace, and trigger validation."""
+    # 0. Validate project and clip count inputs (Phase 21)
+    clip_count_val = target_clip_count if target_clip_count is not None else 3
+    if clip_count_val < 1 or clip_count_val > settings.MAX_CLIPS_PER_JOB:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_CLIP_COUNT",
+                "message": f"Requested clip count must be between 1 and {settings.MAX_CLIPS_PER_JOB} (received {clip_count_val}).",
+                "action": f"Choose a number between 1 and {settings.MAX_CLIPS_PER_JOB}.",
+            },
+        )
+
+    active_project_id = project_id
+    if active_project_id:
+        proj = get_project(active_project_id)
+        if not proj:
+            if active_project_id == "proj_default":
+                create_project(name="Default Workspace")
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": "PROJECT_NOT_FOUND",
+                        "message": f"Project '{active_project_id}' does not exist.",
+                        "action": "Select a valid project or create a new one.",
+                    },
+                )
+    else:
+        active_project_id = "proj_default"
+        if not get_project(active_project_id):
+            create_project(name="Default Workspace")
+
+    hw_pref = (hardware_preference or "auto").strip().lower()
+    if hw_pref not in ("auto", "cpu", "gpu"):
+        hw_pref = "auto"
+
+    if hw_pref == "gpu":
+        from app.hardware import resolve_hardware_mode
+        resolved_mode, _, _, hw_err = resolve_hardware_mode("gpu")
+        if resolved_mode == "gpu_unavailable":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "CUDA_UNAVAILABLE",
+                    "message": hw_err or "Explicit GPU mode requested, but CUDA runtime library cublas64_12.dll is not available.",
+                    "action": "Switch hardware preference to CPU or Auto to process this video.",
+                },
+            )
+
     # 1. Concurrency limit check
     active_count = count_active_jobs()
     if active_count >= settings.MAX_CONCURRENT_JOBS:
@@ -401,6 +489,7 @@ async def create_job_endpoint(
     # 6. Record job in SQLite storage
     create_job(
         job_id=job_id,
+        project_id=active_project_id,
         original_filename=raw_filename,
         safe_filename=safe_filename,
         source_path=target_path,
@@ -409,6 +498,8 @@ async def create_job_endpoint(
         aspect_ratio=ratio_val,
         caption_style=style_val,
         instructions=cleaned_instructions,
+        target_clip_count=clip_count_val,
+        hardware_mode=hw_pref,
         status="validating",
         stage="Validating media with FFprobe",
         message="Video received and queued for stream inspection.",
@@ -419,6 +510,7 @@ async def create_job_endpoint(
 
     return JobCreateResponse(
         job_id=job_id,
+        project_id=active_project_id,
         status="validating",
         message="Video accepted and queued for stream inspection.",
     )
@@ -523,9 +615,58 @@ async def create_job_from_url_endpoint(
     placeholder_filename = "url_import_pending.mp4"
     target_path = source_dir / placeholder_filename
 
+    clip_count_val = request_data.target_clip_count if request_data.target_clip_count is not None else 3
+    if clip_count_val < 1 or clip_count_val > settings.MAX_CLIPS_PER_JOB:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_CLIP_COUNT",
+                "message": f"Requested clip count must be between 1 and {settings.MAX_CLIPS_PER_JOB} (received {clip_count_val}).",
+                "action": f"Choose a number between 1 and {settings.MAX_CLIPS_PER_JOB}.",
+            },
+        )
+
+    active_project_id = request_data.project_id
+    if active_project_id:
+        proj = get_project(active_project_id)
+        if not proj:
+            if active_project_id == "proj_default":
+                create_project(name="Default Workspace")
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": "PROJECT_NOT_FOUND",
+                        "message": f"Project '{active_project_id}' does not exist.",
+                        "action": "Select an existing project or create a new one.",
+                    },
+                )
+    else:
+        active_project_id = "proj_default"
+        if not get_project(active_project_id):
+            create_project(name="Default Workspace")
+
+    hw_pref = (request_data.hardware_preference or "auto").strip().lower()
+    if hw_pref not in ("auto", "cpu", "gpu"):
+        hw_pref = "auto"
+
+    if hw_pref == "gpu":
+        from app.hardware import resolve_hardware_mode
+        resolved_mode, _, _, hw_err = resolve_hardware_mode("gpu")
+        if resolved_mode == "gpu_unavailable":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "CUDA_UNAVAILABLE",
+                    "message": hw_err or "Explicit GPU mode requested, but CUDA runtime library cublas64_12.dll is not available.",
+                    "action": "Switch hardware preference to CPU or Auto to process this video.",
+                },
+            )
+
     # 5. Record job in SQLite storage
     create_job(
         job_id=job_id,
+        project_id=active_project_id,
         original_filename=request_data.url,
         safe_filename=placeholder_filename,
         source_path=target_path,
@@ -534,6 +675,8 @@ async def create_job_from_url_endpoint(
         aspect_ratio=ratio_val,
         caption_style=style_val,
         instructions=cleaned_instructions,
+        target_clip_count=clip_count_val,
+        hardware_mode=hw_pref,
         status="downloading",
         stage="Downloading video from URL",
         message="Video URL accepted and queued for download.",
@@ -546,6 +689,7 @@ async def create_job_from_url_endpoint(
 
     return JobCreateResponse(
         job_id=job_id,
+        project_id=active_project_id,
         status="downloading",
         message="Video URL accepted and queued for download.",
     )
@@ -622,17 +766,39 @@ def get_job_endpoint(job_id: str):
             action=job_record.get("error_action"),
         )
 
+    stage_idx = 7 if job_record["status"] == "completed" else None
+    if job_record["status"] == "downloading":
+        stage_idx = 1
+    elif job_record["status"] == "validating":
+        stage_idx = 2
+    elif job_record["status"] == "transcribing":
+        stage_idx = 3
+    elif job_record["status"] == "selecting":
+        stage_idx = 4
+
     return JobStatusResponse(
         job_id=job_record["job_id"],
+        project_id=job_record.get("project_id"),
         status=job_record["status"],
         stage=job_record["stage"],
+        stage_index=stage_idx,
+        total_stages=7,
+        stage_progress=job_record.get("stage_progress"),
         progress=job_record.get("progress"),
+        elapsed_seconds=job_record.get("elapsed_seconds"),
+        eta_seconds=job_record.get("eta_seconds"),
         message=job_record["message"],
         original_filename=job_record["original_filename"],
         durations=job_record["durations"],
         aspect_ratio=job_record["aspect_ratio"],
         caption_style=job_record["caption_style"],
         instructions=job_record.get("instructions"),
+        target_clip_count=int(job_record.get("target_clip_count") or 3),
+        completed_clips_count=int(job_record.get("completed_clips_count") or 0),
+        hardware_mode=job_record.get("hardware_mode") or "cpu",
+        actual_device=job_record.get("actual_device") or "cpu",
+        actual_compute_type=job_record.get("actual_compute_type") or "int8",
+        cancellation_reason=job_record.get("cancellation_reason"),
         metadata=video_meta,
         transcript=transcript_summary,
         candidates=candidate_summary,
@@ -925,6 +1091,9 @@ def list_job_clips_endpoint(job_id: str):
         clip_dir = get_job_dir(clean_job_id) / "clips" / cid
         clip_mp4 = clip_dir / "clip.mp4"
         is_rendered = clip_mp4.exists() and clip_mp4.stat().st_size > 0
+        thumb_file = clip_dir / "thumbnail.jpg"
+        has_thumb = thumb_file.exists() and thumb_file.stat().st_size > 0
+        thumb_url = f"/api/jobs/{clean_job_id}/clips/{cid}/thumbnail" if (has_thumb or is_rendered) else None
 
         clips.append(
             RenderedClipItem(
@@ -938,6 +1107,7 @@ def list_job_clips_endpoint(job_id: str):
                 score_reasons=c.get("score_reasons", []),
                 preview_url=f"/api/jobs/{clean_job_id}/clips/{cid}/stream",
                 download_url=f"/api/jobs/{clean_job_id}/clips/{cid}/download",
+                thumbnail_url=thumb_url,
                 is_rendered=is_rendered,
             )
         )
@@ -1071,6 +1241,851 @@ def download_clip_endpoint(
         "Accept-Ranges": "bytes",
     }
     return StreamingResponse(download_generator(), status_code=status.HTTP_200_OK, headers=headers)
+
+
+# ---------------------------------------------------------------------------
+# Phase 21: Thumbnail, Cancellation, Hardware, Project & Storage Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get(
+    "/api/jobs/{job_id}/clips/{clip_id}/thumbnail",
+    responses={
+        200: {"description": "JPEG thumbnail frame extracted from rendered clip"},
+        404: {"model": ErrorResponse},
+    },
+)
+def get_clip_thumbnail_endpoint(job_id: str, clip_id: str):
+    """Serve actual extracted JPEG thumbnail frame for a clip."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+
+    clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+    thumb_path = clip_dir / "thumbnail.jpg"
+
+    if not thumb_path.exists() or thumb_path.stat().st_size == 0:
+        clip_mp4 = clip_dir / "clip.mp4"
+        if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
+            extract_clip_thumbnail(clip_mp4, thumb_path, job_id=clean_job_id)
+        else:
+            source_path = None
+        try:
+            source_path = find_source_video_path(clean_job_id)
+        except Exception:
+            source_path = None
+            cand_data = None
+            cand_file = get_job_dir(clean_job_id) / "candidates.json"
+            if cand_file.exists():
+                try:
+                    with open(cand_file, "r", encoding="utf-8") as f:
+                        cand_data = json.load(f)
+                except Exception:
+                    pass
+            cand = next((c for c in cand_data.get("candidates", []) if c.get("candidate_id") == clean_clip_id), None) if cand_data else None
+            if cand and source_path and source_path.exists():
+                extract_source_candidate_thumbnail(
+                    source_path=source_path,
+                    start_seconds=float(cand.get("start_seconds", 0.0)),
+                    end_seconds=float(cand.get("end_seconds", 10.0)),
+                    aspect_ratio=str(cand.get("aspect_ratio", "9:16")),
+                    thumbnail_path=thumb_path,
+                    job_id=clean_job_id,
+                )
+
+    if not thumb_path.exists() or thumb_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "THUMBNAIL_NOT_FOUND",
+                "message": f"Thumbnail for clip '{clean_clip_id}' is not yet available.",
+                "action": "Ensure clip has been rendered.",
+            },
+        )
+
+    # Persist in DB and sync to project if possible
+    try:
+        job_rec = get_job(clean_job_id)
+        proj_id = job_rec.get("project_id") if job_rec else None
+        save_clip_thumbnail_record(
+            job_id=clean_job_id,
+            clip_id=clean_clip_id,
+            project_id=proj_id,
+            thumbnail_path=str(thumb_path),
+            source_type="auto",
+            status="ready",
+        )
+    except Exception:
+        pass
+
+    return FileResponse(thumb_path, media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+
+
+@app.get(
+    "/api/jobs/{job_id}/clips/{clip_id}/thumbnail/status",
+    response_model=ThumbnailStatusResponse,
+)
+def get_clip_thumbnail_status_endpoint(job_id: str, clip_id: str):
+    """Retrieve current thumbnail status and metadata for a clip."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+
+    thumb_rec = get_clip_thumbnail_record(clean_job_id, clean_clip_id)
+    clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+    thumb_path = clip_dir / "thumbnail.jpg"
+
+    exists = thumb_path.exists() and thumb_path.stat().st_size > 0
+    is_custom = bool(thumb_rec and thumb_rec.get("source_type") in ("custom_frame", "uploaded"))
+    source_type = thumb_rec.get("source_type", "auto") if thumb_rec else "auto"
+    timestamp_sec = thumb_rec.get("timestamp_seconds") if thumb_rec else None
+    file_size = thumb_path.stat().st_size if exists else None
+    updated_at = thumb_rec.get("updated_at") if thumb_rec else None
+
+    return ThumbnailStatusResponse(
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        exists=exists,
+        is_custom=is_custom,
+        source_type=source_type,
+        timestamp_seconds=timestamp_sec,
+        thumbnail_url=f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/thumbnail" if exists else None,
+        file_size_bytes=file_size,
+        updated_at=updated_at,
+    )
+
+
+@app.post(
+    "/api/jobs/{job_id}/clips/{clip_id}/thumbnail/custom",
+    response_model=ThumbnailResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+def custom_clip_thumbnail_endpoint(job_id: str, clip_id: str, req: CustomThumbnailRequest):
+    """Capture and save an exact video frame as the custom thumbnail."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+
+    clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    thumb_path = clip_dir / "thumbnail.jpg"
+    clip_mp4 = clip_dir / "clip.mp4"
+
+    extracted = False
+    if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
+        extracted = extract_clip_thumbnail(
+            clip_path=clip_mp4,
+            thumbnail_path=thumb_path,
+            job_id=clean_job_id,
+            exact_timestamp=req.timestamp_seconds,
+        )
+    else:
+        source_path = None
+        try:
+            source_path = find_source_video_path(clean_job_id)
+        except Exception:
+            source_path = None
+        cand_data = None
+        cand_file = get_job_dir(clean_job_id) / "candidates.json"
+        if cand_file.exists():
+            try:
+                with open(cand_file, "r", encoding="utf-8") as f:
+                    cand_data = json.load(f)
+            except Exception:
+                pass
+        cand = next((c for c in cand_data.get("candidates", []) if c.get("candidate_id") == clean_clip_id), None) if cand_data else None
+        start_sec = float(cand.get("start_seconds", 0.0)) if cand else 0.0
+        end_sec = float(cand.get("end_seconds", start_sec + 10.0)) if cand else start_sec + 10.0
+        aspect_ratio = str(cand.get("aspect_ratio", "9:16")) if cand else "9:16"
+
+        if source_path and source_path.exists():
+            extracted = extract_source_candidate_thumbnail(
+                source_path=source_path,
+                start_seconds=start_sec,
+                end_seconds=end_sec,
+                aspect_ratio=aspect_ratio,
+                thumbnail_path=thumb_path,
+                job_id=clean_job_id,
+                exact_offset=req.timestamp_seconds,
+            )
+
+    if not extracted or not thumb_path.exists() or thumb_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "THUMBNAIL_EXTRACTION_FAILED",
+                "message": f"Could not capture frame at timestamp {req.timestamp_seconds:.2f}s.",
+                "action": "Ensure video has valid frames at the requested timecode.",
+            },
+        )
+
+    # Save custom backup
+    custom_thumb = clip_dir / "custom_thumbnail.jpg"
+    try:
+        shutil.copy2(thumb_path, custom_thumb)
+    except Exception:
+        pass
+
+    # Sync with project thumbnails folder
+    job_rec = get_job(clean_job_id)
+    proj_id = job_rec.get("project_id") if job_rec else None
+    if proj_id:
+        proj = get_project(proj_id)
+        if proj:
+            proj_thumb_dir = Path(proj["folder_path"]) / "thumbnails"
+            proj_thumb_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(thumb_path, proj_thumb_dir / f"{clean_job_id}_{clean_clip_id}.jpg")
+
+    save_clip_thumbnail_record(
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        project_id=proj_id,
+        thumbnail_path=str(thumb_path),
+        source_type="custom_frame",
+        timestamp_seconds=req.timestamp_seconds,
+        status="ready",
+    )
+
+    return ThumbnailResponse(
+        status="updated",
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        thumbnail_url=f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/thumbnail",
+        is_custom=True,
+        source_type="custom_frame",
+        timestamp_seconds=req.timestamp_seconds,
+        message=f"Custom thumbnail captured at {req.timestamp_seconds:.2f}s",
+    )
+
+
+@app.post(
+    "/api/jobs/{job_id}/clips/{clip_id}/thumbnail/upload",
+    response_model=ThumbnailResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def upload_clip_thumbnail_endpoint(job_id: str, clip_id: str, file: UploadFile = File(...)):
+    """Upload a custom JPEG or PNG image to use as clip thumbnail."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_IMAGE_FORMAT",
+                "message": "Only JPEG, PNG, or WebP images are supported.",
+                "action": "Upload a valid JPEG or PNG file.",
+            },
+        )
+
+    clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    temp_upload = clip_dir / f"upload_tmp_{uuid.uuid4().hex[:8]}{ext}"
+    thumb_path = clip_dir / "thumbnail.jpg"
+
+    try:
+        content = await file.read()
+        if len(content) > 15 * 1024 * 1024:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "FILE_TOO_LARGE", "message": "Thumbnail must be under 15MB.", "action": "Choose a smaller image."},
+            )
+        temp_upload.write_bytes(content)
+
+        ok = convert_uploaded_image_to_thumbnail(temp_upload, thumb_path)
+        if not ok or not thumb_path.exists() or thumb_path.stat().st_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "IMAGE_CONVERSION_FAILED", "message": "Failed to decode and optimize image.", "action": "Ensure the image file is valid."},
+            )
+
+        custom_thumb = clip_dir / "custom_thumbnail.jpg"
+        try:
+            shutil.copy2(thumb_path, custom_thumb)
+        except Exception:
+            pass
+
+        job_rec = get_job(clean_job_id)
+        proj_id = job_rec.get("project_id") if job_rec else None
+        if proj_id:
+            proj = get_project(proj_id)
+            if proj:
+                proj_thumb_dir = Path(proj["folder_path"]) / "thumbnails"
+                proj_thumb_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(thumb_path, proj_thumb_dir / f"{clean_job_id}_{clean_clip_id}.jpg")
+
+        save_clip_thumbnail_record(
+            job_id=clean_job_id,
+            clip_id=clean_clip_id,
+            project_id=proj_id,
+            thumbnail_path=str(thumb_path),
+            source_type="uploaded",
+            status="ready",
+        )
+
+        return ThumbnailResponse(
+            status="updated",
+            job_id=clean_job_id,
+            clip_id=clean_clip_id,
+            thumbnail_url=f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/thumbnail",
+            is_custom=True,
+            source_type="uploaded",
+            message="Custom thumbnail uploaded successfully",
+        )
+    finally:
+        if temp_upload.exists():
+            try:
+                temp_upload.unlink()
+            except Exception:
+                pass
+
+
+@app.post(
+    "/api/jobs/{job_id}/clips/{clip_id}/thumbnail/reset",
+    response_model=ThumbnailResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+def reset_clip_thumbnail_endpoint(job_id: str, clip_id: str):
+    """Reset custom thumbnail to the automatically generated keyframe."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+
+    clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+    thumb_path = clip_dir / "thumbnail.jpg"
+    auto_thumb = clip_dir / "auto_thumbnail.jpg"
+    custom_thumb = clip_dir / "custom_thumbnail.jpg"
+
+    if auto_thumb.exists() and auto_thumb.stat().st_size > 0:
+        shutil.copy2(auto_thumb, thumb_path)
+    else:
+        clip_mp4 = clip_dir / "clip.mp4"
+        if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
+            extract_clip_thumbnail(clip_mp4, thumb_path, job_id=clean_job_id)
+        else:
+            source_path = None
+            try:
+                source_path = find_source_video_path(clean_job_id)
+            except Exception:
+                source_path = None
+            cand_data = None
+            cand_file = get_job_dir(clean_job_id) / "candidates.json"
+            if cand_file.exists():
+                try:
+                    with open(cand_file, "r", encoding="utf-8") as f:
+                        cand_data = json.load(f)
+                except Exception:
+                    pass
+            cand = next((c for c in cand_data.get("candidates", []) if c.get("candidate_id") == clean_clip_id), None) if cand_data else None
+            if cand and source_path and source_path.exists():
+                extract_source_candidate_thumbnail(
+                    source_path=source_path,
+                    start_seconds=float(cand.get("start_seconds", 0.0)),
+                    end_seconds=float(cand.get("end_seconds", 10.0)),
+                    aspect_ratio=str(cand.get("aspect_ratio", "9:16")),
+                    thumbnail_path=thumb_path,
+                    job_id=clean_job_id,
+                )
+
+    if custom_thumb.exists():
+        try:
+            custom_thumb.unlink()
+        except Exception:
+            pass
+
+    job_rec = get_job(clean_job_id)
+    proj_id = job_rec.get("project_id") if job_rec else None
+    if proj_id and thumb_path.exists():
+        proj = get_project(proj_id)
+        if proj:
+            proj_thumb_dir = Path(proj["folder_path"]) / "thumbnails"
+            proj_thumb_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(thumb_path, proj_thumb_dir / f"{clean_job_id}_{clean_clip_id}.jpg")
+
+    save_clip_thumbnail_record(
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        project_id=proj_id,
+        thumbnail_path=str(thumb_path),
+        source_type="auto",
+        status="ready",
+    )
+
+    return ThumbnailResponse(
+        status="reset",
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        thumbnail_url=f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/thumbnail",
+        is_custom=False,
+        source_type="auto",
+        message="Reset to automatically generated thumbnail",
+    )
+
+
+@app.post(
+    "/api/jobs/{job_id}/clips/{clip_id}/thumbnail/regenerate",
+    response_model=ThumbnailResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+def regenerate_clip_thumbnail_endpoint(job_id: str, clip_id: str):
+    """Regenerate representative thumbnail frame without re-rendering the clip MP4."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+
+    clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    thumb_path = clip_dir / "thumbnail.jpg"
+    clip_mp4 = clip_dir / "clip.mp4"
+
+    extracted = False
+    if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
+        extracted = extract_clip_thumbnail(clip_mp4, thumb_path, job_id=clean_job_id)
+    else:
+        source_path = None
+        try:
+            source_path = find_source_video_path(clean_job_id)
+        except Exception:
+            source_path = None
+        cand_data = None
+        cand_file = get_job_dir(clean_job_id) / "candidates.json"
+        if cand_file.exists():
+            try:
+                with open(cand_file, "r", encoding="utf-8") as f:
+                    cand_data = json.load(f)
+            except Exception:
+                pass
+        cand = next((c for c in cand_data.get("candidates", []) if c.get("candidate_id") == clean_clip_id), None) if cand_data else None
+        if cand and source_path and source_path.exists():
+            extracted = extract_source_candidate_thumbnail(
+                source_path=source_path,
+                start_seconds=float(cand.get("start_seconds", 0.0)),
+                end_seconds=float(cand.get("end_seconds", 10.0)),
+                aspect_ratio=str(cand.get("aspect_ratio", "9:16")),
+                thumbnail_path=thumb_path,
+                job_id=clean_job_id,
+            )
+
+    if not extracted or not thumb_path.exists() or thumb_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "THUMBNAIL_REGENERATION_FAILED",
+                "message": "Failed to extract thumbnail frame.",
+                "action": "Ensure source media exists.",
+            },
+        )
+
+    job_rec = get_job(clean_job_id)
+    proj_id = job_rec.get("project_id") if job_rec else None
+    if proj_id:
+        proj = get_project(proj_id)
+        if proj:
+            proj_thumb_dir = Path(proj["folder_path"]) / "thumbnails"
+            proj_thumb_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(thumb_path, proj_thumb_dir / f"{clean_job_id}_{clean_clip_id}.jpg")
+
+    save_clip_thumbnail_record(
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        project_id=proj_id,
+        thumbnail_path=str(thumb_path),
+        source_type="auto",
+        status="ready",
+    )
+
+    return ThumbnailResponse(
+        status="regenerated",
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        thumbnail_url=f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/thumbnail",
+        is_custom=False,
+        source_type="auto",
+        message="Thumbnail regenerated successfully",
+    )
+
+
+@app.get(
+    "/api/projects/{project_id}/thumbnails/{filename}",
+    responses={
+        200: {"description": "Project thumbnail image"},
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def get_project_thumbnail_endpoint(project_id: str, filename: str):
+    """Serve validated thumbnail image strictly from project thumbnails directory."""
+    clean_proj_id = re.sub(r"[^a-zA-Z0-9_\-]", "", project_id)
+    clean_filename = sanitize_filename(filename)
+    if not clean_filename or not clean_filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_FILENAME", "message": "Invalid thumbnail filename requested."},
+        )
+    proj = get_project(clean_proj_id)
+    if not proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Project '{clean_proj_id}' not found."},
+        )
+    proj_dir = Path(proj["folder_path"]).resolve()
+    if not is_safe_project_dir(proj_dir):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "UNSAFE_PROJECT_DIR", "message": "Project directory is outside approved project storage."},
+        )
+    thumb_path = (proj_dir / "thumbnails" / clean_filename).resolve()
+    if proj_dir not in thumb_path.parents or not thumb_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "THUMBNAIL_NOT_FOUND", "message": f"Thumbnail '{clean_filename}' was not found in project."},
+        )
+    media_type = "image/png" if thumb_path.suffix.lower() == ".png" else "image/jpeg"
+    return FileResponse(thumb_path, media_type=media_type, headers={"Cache-Control": "no-cache"})
+
+
+
+@app.post(
+    "/api/jobs/{job_id}/cancel",
+    response_model=JobCancelResponse,
+    responses={
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+    },
+)
+def cancel_job_endpoint(job_id: str):
+    """Cancel an active or queued job, terminating its subprocesses and setting cancelled status."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    job_record = get_job(clean_job_id)
+    if not job_record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "JOB_NOT_FOUND",
+                "message": f"Job with ID '{job_id}' does not exist.",
+                "action": "Verify job ID.",
+            },
+        )
+
+    current_status = job_record.get("status")
+    if current_status == "cancelled":
+        return JobCancelResponse(
+            job_id=clean_job_id,
+            status="cancelled",
+            message="Job is already cancelled.",
+            cancelled_at=job_record.get("cancelled_at") or get_iso_now(),
+        )
+
+    if current_status in ("completed", "failed"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "INVALID_JOB_TRANSITION",
+                "message": f"Job '{job_id}' is already in terminal state '{current_status}' and cannot be cancelled.",
+                "action": "Only active or queued jobs can be cancelled.",
+            },
+        )
+
+    cancellation_registry.request_cancellation(clean_job_id)
+    cancel_job_in_db(clean_job_id, reason="User requested cancellation")
+    now_iso = get_iso_now()
+
+    return JobCancelResponse(
+        job_id=clean_job_id,
+        status="cancelled",
+        message="Cancellation request accepted and processing stopped.",
+        cancelled_at=now_iso,
+    )
+
+
+@app.get(
+    "/api/system/hardware",
+    response_model=HardwareInfoResponse,
+)
+def get_hardware_endpoint():
+    """Retrieve runtime GPU/CPU inference capability and recommended mode."""
+    info = get_hardware_info_dict()
+    return HardwareInfoResponse(**info)
+
+
+@app.post(
+    "/api/projects",
+    response_model=ProjectResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={422: {"model": ErrorResponse}},
+)
+def create_project_endpoint(project_data: ProjectCreate):
+    """Create a new project workspace backed by SQLite and filesystem."""
+    clean_name = project_data.name.strip()
+    if not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "INVALID_PROJECT_NAME", "message": "Project name cannot be empty."},
+        )
+    proj = create_project(
+        name=clean_name,
+        description=project_data.description,
+        hardware_preference=project_data.hardware_preference or "auto",
+        default_clip_count=project_data.default_clip_count or 3,
+        default_duration=project_data.default_duration or 30,
+        default_aspect_ratio=project_data.default_aspect_ratio or "9:16",
+        default_caption_style=project_data.default_caption_style or "clean",
+    )
+    return ProjectResponse(**proj)
+
+
+@app.get(
+    "/api/projects",
+    response_model=ProjectListResponse,
+)
+def list_projects_endpoint():
+    """List all saved projects in local SQLite storage."""
+    projs = list_projects()
+    return ProjectListResponse(projects=[ProjectResponse(**p) for p in projs])
+
+
+@app.get(
+    "/api/projects/{project_id}",
+    response_model=ProjectResponse,
+    responses={404: {"model": ErrorResponse}},
+)
+def get_project_endpoint(project_id: str):
+    """Get project details, storage path, source media, and job history."""
+    clean_id = re.sub(r"[^a-zA-Z0-9_\-]", "", project_id)
+    proj = get_project(clean_id)
+    if not proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Project '{project_id}' not found."},
+        )
+    return ProjectResponse(**proj)
+
+
+@app.patch(
+    "/api/projects/{project_id}",
+    response_model=ProjectResponse,
+    responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
+def update_project_endpoint(project_id: str, updates: ProjectUpdate):
+    """Update project name, hardware preference, or default settings."""
+    clean_id = re.sub(r"[^a-zA-Z0-9_\-]", "", project_id)
+    proj = get_project(clean_id)
+    if not proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Project '{project_id}' not found."},
+        )
+
+    updated = update_project(
+        project_id=clean_id,
+        name=updates.name,
+        description=updates.description,
+        hardware_preference=updates.hardware_preference,
+        default_clip_count=updates.default_clip_count,
+        default_duration=updates.default_duration,
+        default_aspect_ratio=updates.default_aspect_ratio,
+        default_caption_style=updates.default_caption_style,
+    )
+    return ProjectResponse(**updated)
+
+
+@app.delete(
+    "/api/projects/{project_id}",
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+)
+def delete_project_endpoint(project_id: str):
+    """Delete project and remove files safely inside PROJECTS_DIR."""
+    clean_id = re.sub(r"[^a-zA-Z0-9_\-]", "", project_id)
+    proj = get_project(clean_id)
+    if not proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Project '{project_id}' not found."},
+        )
+    try:
+        delete_project(clean_id)
+    except RuntimeError as err:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "PROJECT_BUSY", "message": str(err)},
+        )
+    return {"status": "deleted", "project_id": clean_id, "message": f"Project '{proj['name']}' was deleted."}
+
+
+@app.post(
+    "/api/storage/open-folder",
+    response_model=OpenFolderResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+)
+async def open_folder_endpoint(req: OpenFolderRequest):
+    """Open approved storage directory in Windows File Explorer safely without blocking event loop."""
+    target_type = (req.target_type or "downloads").lower().strip()
+    allowed_types = {"downloads", "projects", "projects_root", "project", "clips", "thumbnails", "sources", "clip"}
+    if target_type not in allowed_types:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_TARGET_TYPE",
+                "message": f"Target type '{target_type}' is not supported.",
+                "action": "Use one of: downloads, projects, project, clips, thumbnails, sources, clip.",
+            },
+        )
+
+    target_path: Optional[Path] = None
+
+    if target_type == "downloads":
+        target_path = settings.DOWNLOADS_DIR
+    elif target_type in ("projects", "projects_root"):
+        target_path = settings.PROJECTS_DIR
+    elif target_type in ("project", "sources"):
+        if not req.project_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "MISSING_PROJECT_ID",
+                    "message": "project_id is required to open a project directory.",
+                    "action": "Provide a valid project ID.",
+                },
+            )
+        clean_proj_id = re.sub(r"[^a-zA-Z0-9_\-]", "", req.project_id)
+        proj = get_project(clean_proj_id)
+        if not proj:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": "PROJECT_NOT_FOUND",
+                    "message": f"Project '{clean_proj_id}' was not found.",
+                    "action": "Verify project ID.",
+                },
+            )
+        proj_dir = Path(proj["folder_path"]).resolve()
+        if not is_safe_project_dir(proj_dir):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "UNSAFE_PROJECT_DIR",
+                    "message": "Project directory is outside approved project storage.",
+                    "action": "Verify project settings.",
+                },
+            )
+        if target_type == "sources":
+            target_path = proj_dir / "sources"
+        else:
+            target_path = proj_dir
+    elif target_type == "clips":
+        if req.project_id:
+            clean_proj_id = re.sub(r"[^a-zA-Z0-9_\-]", "", req.project_id)
+            proj = get_project(clean_proj_id)
+            if not proj:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"code": "PROJECT_NOT_FOUND", "message": f"Project '{clean_proj_id}' not found."},
+                )
+            target_path = Path(proj["folder_path"]).resolve() / "clips"
+        elif req.job_id:
+            clean_job_id = re.sub(r"[^a-zA-Z0-9_\-]", "", req.job_id)
+            target_path = get_job_dir(clean_job_id) / "clips"
+        else:
+            target_path = settings.PROJECTS_DIR
+    elif target_type == "thumbnails":
+        if req.project_id:
+            clean_proj_id = re.sub(r"[^a-zA-Z0-9_\-]", "", req.project_id)
+            proj = get_project(clean_proj_id)
+            if not proj:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"code": "PROJECT_NOT_FOUND", "message": f"Project '{clean_proj_id}' not found."},
+                )
+            target_path = Path(proj["folder_path"]).resolve() / "thumbnails"
+        elif req.job_id:
+            clean_job_id = re.sub(r"[^a-zA-Z0-9_\-]", "", req.job_id)
+            target_path = get_job_dir(clean_job_id) / "clips"
+        else:
+            target_path = settings.PROJECTS_DIR
+    elif target_type == "clip":
+        clean_job_id = re.sub(r"[^a-zA-Z0-9_\-]", "", req.job_id or "")
+        clean_clip_id = re.sub(r"[^a-zA-Z0-9_\-]", "", req.clip_id or "")
+        if not clean_job_id or not clean_clip_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "MISSING_CLIP_IDENTIFIER",
+                    "message": "Both job_id and clip_id are required to open a clip folder.",
+                    "action": "Provide valid job_id and clip_id.",
+                },
+            )
+        clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+        if clip_dir.exists():
+            target_path = clip_dir
+        else:
+            target_path = get_job_dir(clean_job_id) / "clips"
+
+    if not target_path:
+        target_path = settings.DOWNLOADS_DIR
+
+    resolved = target_path.resolve()
+
+    # Reject UNC paths
+    str_resolved = str(resolved)
+    if str_resolved.startswith("\\\\") or str_resolved.startswith("//"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "UNSAFE_PATH", "message": "UNC network paths are rejected for security.", "action": "Use local directories."},
+        )
+
+    allowed_roots = [
+        settings.PROJECTS_DIR.resolve(),
+        settings.DOWNLOADS_DIR.resolve(),
+        settings.DATA_DIR.resolve(),
+        settings.DEFAULT_STORAGE_ROOT.resolve(),
+        settings.JOBS_DIR.resolve(),
+    ]
+
+    is_safe = any(
+        resolved == root or (root in resolved.parents)
+        for root in allowed_roots
+    )
+
+    if not is_safe:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "FORBIDDEN_PATH",
+                "message": "Resolved directory is outside permitted application storage roots.",
+                "action": "Access is restricted to configured project, download, and job storage.",
+            },
+        )
+
+    # Ensure directory exists for approved locations
+    resolved.mkdir(parents=True, exist_ok=True)
+
+    # Execute opening on OS without blocking FastAPI event loop
+    def _open_in_os(p: Path):
+        if os.name == "nt":
+            if hasattr(os, "startfile"):
+                os.startfile(str(p))
+            else:
+                proc = subprocess.run(["explorer.exe", str(p)], timeout=5, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"explorer.exe returned non-zero code {proc.returncode}")
+        elif sys.platform == "darwin":
+            subprocess.run(["open", str(p)], timeout=5, check=True)
+        else:
+            subprocess.run(["xdg-open", str(p)], timeout=5, check=True)
+
+    try:
+        await asyncio.to_thread(_open_in_os, resolved)
+    except Exception as exc:
+        logger.error(f"Failed to open explorer for {resolved}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "EXPLORER_LAUNCH_FAILED",
+                "message": f"Could not launch Windows File Explorer: {exc}",
+                "action": "Ensure Windows Explorer is running or copy the directory path.",
+            },
+        )
+
+    return OpenFolderResponse(
+        status="opened",
+        path=str(resolved),
+        message=f"Folder opened in Windows File Explorer: {resolved}",
+    )
 
 
 

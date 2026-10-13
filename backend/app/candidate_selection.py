@@ -311,15 +311,23 @@ def generate_candidate_clips(
     aspect_ratio: str = "9:16",
     max_per_duration: Optional[int] = None,
     iou_threshold: Optional[float] = None,
+    target_clip_count: Optional[int] = None,
 ) -> List[CandidateClip]:
     """
     Generate, score, rank, and deduplicate candidate clip ranges.
-    Returns deterministic list of CandidateClip objects.
+    Returns deterministic list of CandidateClip objects up to target_clip_count (or max_per_duration).
+    Never duplicates or fabricates clips to satisfy requested count.
     """
-    if max_per_duration is None:
-        max_per_duration = settings.MAX_CANDIDATES_PER_DURATION
     if iou_threshold is None:
         iou_threshold = settings.CANDIDATE_OVERLAP_IOU_THRESHOLD
+
+    # Determine limit on total clips to return
+    total_requested = (
+        target_clip_count
+        if target_clip_count is not None and target_clip_count > 0
+        else (max_per_duration or settings.MAX_CANDIDATES_PER_DURATION) * len(target_durations)
+    )
+    total_requested = min(total_requested, getattr(settings, "MAX_CLIPS_PER_JOB", 30))
 
     if not segments or source_duration <= 0.0:
         logger.info("Empty transcript segments or invalid source duration, returning 0 candidates")
@@ -347,7 +355,6 @@ def generate_candidate_clips(
                 continue
 
             # Snap end time to nearest segment boundary near ideal_end_t
-            # We look for a segment that ends within [ideal_end_t - 2.5, ideal_end_t + 2.5]
             best_end_t = None
             min_dist = float("inf")
 
@@ -359,7 +366,6 @@ def generate_candidate_clips(
                     best_end_t = k_end
 
             if best_end_t is None:
-                # Snap to exact target_dur or clamp to source_duration
                 best_end_t = min(source_duration, ideal_end_t)
             else:
                 best_end_t = min(source_duration, best_end_t)
@@ -414,48 +420,46 @@ def generate_candidate_clips(
                 "aspect_ratio": aspect_ratio,
             })
 
-    # Deduplicate candidates per duration using Non-Maximum Suppression (NMS)
-    final_candidates: List[CandidateClip] = []
-    cand_counter = 1
+    # Combine all raw candidates and sort descending by score, tie-break by start_seconds
+    all_raw_candidates: List[Dict[str, Any]] = []
+    for d_cands in raw_candidates_by_duration.values():
+        all_raw_candidates.extend(d_cands)
+    all_raw_candidates.sort(key=lambda c: (-c["score"], c["start_seconds"]))
 
-    for target_dur in sorted(target_durations):
-        duration_cands = raw_candidates_by_duration.get(target_dur, [])
-        # Sort candidates descending by score, tie-break by start_time ascending for determinism
-        duration_cands.sort(key=lambda c: (-c["score"], c["start_seconds"]))
-
-        kept: List[Dict[str, Any]] = []
-        for cand in duration_cands:
-            is_dup = False
-            for k in kept:
-                iou = calculate_temporal_iou(
-                    cand["start_seconds"], cand["end_seconds"],
-                    k["start_seconds"], k["end_seconds"]
-                )
-                if iou >= iou_threshold:
-                    is_dup = True
-                    break
-
-            if not is_dup:
-                kept.append(cand)
-                if len(kept) >= max_per_duration:
-                    break
-
+    # Deduplicate candidates across transcript using Non-Maximum Suppression (NMS)
+    kept: List[Dict[str, Any]] = []
+    for cand in all_raw_candidates:
+        is_dup = False
         for k in kept:
-            candidate_id = f"cand_{cand_counter}"
-            cand_counter += 1
-            final_candidates.append(
-                CandidateClip(
-                    candidate_id=candidate_id,
-                    start_seconds=k["start_seconds"],
-                    end_seconds=k["end_seconds"],
-                    duration_seconds=k["duration_seconds"],
-                    target_duration=k["target_duration"],
-                    score=k["score"],
-                    score_reasons=k["score_reasons"],
-                    transcript_excerpt=k["transcript_excerpt"],
-                    aspect_ratio=k["aspect_ratio"],
-                )
+            iou = calculate_temporal_iou(
+                cand["start_seconds"], cand["end_seconds"],
+                k["start_seconds"], k["end_seconds"]
             )
+            if iou >= iou_threshold:
+                is_dup = True
+                break
+
+        if not is_dup:
+            kept.append(cand)
+            if len(kept) >= total_requested:
+                break
+
+    final_candidates: List[CandidateClip] = []
+    for idx, k in enumerate(kept, start=1):
+        candidate_id = f"cand_{idx}"
+        final_candidates.append(
+            CandidateClip(
+                candidate_id=candidate_id,
+                start_seconds=k["start_seconds"],
+                end_seconds=k["end_seconds"],
+                duration_seconds=k["duration_seconds"],
+                target_duration=k["target_duration"],
+                score=k["score"],
+                score_reasons=k["score_reasons"],
+                transcript_excerpt=k["transcript_excerpt"],
+                aspect_ratio=k["aspect_ratio"],
+            )
+        )
 
     # Sort final candidates: primary by target duration, secondary by score descending
     final_candidates.sort(key=lambda c: (c.target_duration, -c.score))
@@ -485,6 +489,7 @@ def select_and_persist_candidates(
     durations: List[int],
     aspect_ratio: str = "9:16",
     instructions: Optional[str] = None,
+    target_clip_count: int = 3,
 ) -> Dict[str, Any]:
     """
     Load transcript.json for job, run candidate selection, and atomically persist candidates.json.
@@ -507,6 +512,7 @@ def select_and_persist_candidates(
         target_durations=durations,
         instructions=instructions,
         aspect_ratio=aspect_ratio,
+        target_clip_count=target_clip_count,
     )
 
     parsed_inst = parse_instructions(instructions)
@@ -523,11 +529,22 @@ def select_and_persist_candidates(
             "unsupported_notes": parsed_inst.unsupported_notes,
         }
 
+    actual_count = len(candidates)
+    if actual_count < target_clip_count:
+        explanation = (
+            f"{actual_count} of {target_clip_count} requested clips generated. "
+            "The source video transcript had limited non-overlapping speech sections suitable for highlights."
+        )
+    else:
+        explanation = f"{actual_count} of {target_clip_count} requested clips generated."
+
     result_payload = {
         "job_id": job_id,
         "source_duration": round(source_duration, 2),
         "aspect_ratio": aspect_ratio,
-        "candidate_count": len(candidates),
+        "requested_clip_count": target_clip_count,
+        "candidate_count": actual_count,
+        "explanation": explanation,
         "candidates": [c.model_dump() for c in candidates],
         "instructions_summary": instructions_summary,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -539,7 +556,9 @@ def select_and_persist_candidates(
     top_score = max((c.score for c in candidates), default=None)
     summary = {
         "has_candidates": True,
-        "candidate_count": len(candidates),
+        "candidate_count": actual_count,
+        "requested_clip_count": target_clip_count,
+        "explanation": explanation,
         "durations": durations,
         "top_score": top_score,
         "instructions_applied": bool(instructions_summary),

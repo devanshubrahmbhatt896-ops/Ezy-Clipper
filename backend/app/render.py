@@ -10,10 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from app.cancellation import JobCancelledError, run_cancellable_subprocess
 from app.captions import generate_clip_captions
 from app.config import settings
 from app.media import probe_video
-from app.storage import get_job
+from app.storage import get_job, get_project, save_clip_thumbnail_record, get_clip_thumbnail_record
+from app.thumbnails import extract_clip_thumbnail
 
 logger = logging.getLogger("clipper.render")
 
@@ -118,28 +120,50 @@ def load_transcript_segments(job_id: str) -> list:
 
 
 def find_source_video_path(job_id: str) -> Path:
-    """Locate the validated source video file in the job's source workspace."""
-    source_dir = settings.JOBS_DIR / job_id / "source"
-    if not source_dir.exists():
-        raise RenderError(
-            "SOURCE_NOT_FOUND",
-            f"Source media directory for job '{job_id}' does not exist.",
-            "The upload may have been removed or never initialized.",
-        )
+    """Locate the validated source video file in the job record, workspace, or persistent storage."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    job_record = get_job(clean_job_id)
 
-    media_files = [
-        f for f in source_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in settings.ALLOWED_EXTENSIONS
-    ]
+    # 1. Check job record's persisted source_path
+    if job_record and job_record.get("source_path"):
+        try:
+            sp = Path(job_record["source_path"]).resolve()
+            if sp.exists() and sp.is_file() and sp.stat().st_size > 0:
+                return sp
+        except Exception:
+            pass
 
-    if not media_files:
-        raise RenderError(
-            "SOURCE_FILE_NOT_FOUND",
-            f"No source video file found in workspace for job '{job_id}'.",
-            "Please upload the video file again.",
-        )
+    # 2. Check job source workspace directory
+    source_dir = settings.JOBS_DIR / clean_job_id / "source"
+    if source_dir.exists():
+        media_files = [
+            f for f in source_dir.iterdir()
+            if f.is_file() and f.suffix.lower() in settings.ALLOWED_EXTENSIONS
+        ]
+        if media_files:
+            return media_files[0].resolve()
 
-    return media_files[0].resolve()
+    # 3. Check project sources directory
+    if job_record and job_record.get("project_id"):
+        proj = get_project(job_record["project_id"])
+        if proj and proj.get("folder_path"):
+            proj_src = Path(proj["folder_path"]) / "sources"
+            if proj_src.exists() and job_record.get("safe_filename"):
+                psf = (proj_src / job_record["safe_filename"]).resolve()
+                if psf.exists() and psf.is_file() and psf.stat().st_size > 0:
+                    return psf
+
+    # 4. Check centralized downloads directory
+    if job_record and job_record.get("safe_filename"):
+        cd = (settings.DOWNLOADS_DIR / job_record["safe_filename"]).resolve()
+        if cd.exists() and cd.is_file() and cd.stat().st_size > 0:
+            return cd
+
+    raise RenderError(
+        "SOURCE_FILE_NOT_FOUND",
+        f"No source video file found in workspace or storage for job '{job_id}'.",
+        "Please upload or import the video file again.",
+    )
 
 
 def render_candidate_clip(
@@ -206,6 +230,18 @@ def render_candidate_clip(
                     and cached_meta.get("caption_style") == target_style
                     and cached_meta.get("file_size_bytes") == final_mp4.stat().st_size
                 ):
+                    # Ensure thumbnail exists for cached renders
+                    thumb_file = clip_dir / "thumbnail.jpg"
+                    if not thumb_file.exists() or thumb_file.stat().st_size == 0:
+                        try:
+                            extract_clip_thumbnail(
+                                clip_path=final_mp4,
+                                thumbnail_path=thumb_file,
+                                clip_duration=float(cached_meta.get("duration_seconds", 0.0)),
+                                job_id=clean_job_id,
+                            )
+                        except Exception:
+                            pass
                     return {
                         "job_id": clean_job_id,
                         "candidate_id": clean_cand_id,
@@ -303,14 +339,23 @@ def render_candidate_clip(
 
         try:
             logger.info("Starting FFmpeg render for job %s candidate %s", clean_job_id, clean_cand_id)
-            result = subprocess.run(
+            result = run_cancellable_subprocess(
                 cmd,
+                job_id=clean_job_id,
                 cwd=str(clip_dir),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
                 timeout=render_timeout,
                 check=False,
+            )
+        except JobCancelledError:
+            if temp_mp4.exists():
+                try:
+                    temp_mp4.unlink()
+                except OSError:
+                    pass
+            raise RenderError(
+                "JOB_CANCELLED",
+                "Video rendering was cancelled by user request.",
+                "Job processing has stopped.",
             )
         except subprocess.TimeoutExpired:
             if temp_mp4.exists():
@@ -362,6 +407,42 @@ def render_candidate_clip(
 
         os.replace(temp_mp4, final_mp4)
 
+        # Extract real representative thumbnail frame from rendered clip if not custom
+        thumb_file = clip_dir / "thumbnail.jpg"
+        existing_thumb_rec = get_clip_thumbnail_record(clean_job_id, clean_cand_id)
+        is_custom = existing_thumb_rec and existing_thumb_rec.get("source_type") in ("custom_frame", "uploaded")
+
+        has_thumb = False
+        if not is_custom or not thumb_file.exists():
+            has_thumb = extract_clip_thumbnail(
+                clip_path=final_mp4,
+                thumbnail_path=thumb_file,
+                clip_duration=duration_sec,
+                job_id=clean_job_id,
+            )
+            # Sync to project thumbnails folder and update SQLite
+            try:
+                job_data = get_job(clean_job_id)
+                proj_id = job_data.get("project_id") if job_data else None
+                if proj_id:
+                    proj = get_project(proj_id)
+                    if proj:
+                        proj_thumb_dir = Path(proj["folder_path"]) / "thumbnails"
+                        proj_thumb_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(thumb_file, proj_thumb_dir / f"{clean_job_id}_{clean_cand_id}.jpg")
+                save_clip_thumbnail_record(
+                    job_id=clean_job_id,
+                    clip_id=clean_cand_id,
+                    project_id=proj_id,
+                    thumbnail_path=str(thumb_file),
+                    source_type="auto",
+                    status="ready",
+                )
+            except Exception as sync_err:
+                logger.debug("Render thumbnail sync note: %s", sync_err)
+        else:
+            has_thumb = True
+
         # Write clip metadata
         clip_meta = {
             "job_id": clean_job_id,
@@ -375,6 +456,8 @@ def render_candidate_clip(
             "has_captions": caption_info.get("has_captions", False),
             "caption_segment_count": caption_info.get("segment_count", 0),
             "has_audio": has_audio,
+            "has_thumbnail": has_thumb,
+            "thumbnail_file": "thumbnail.jpg" if has_thumb else None,
             "file_size_bytes": final_mp4.stat().st_size,
             "rendered_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -396,6 +479,7 @@ def render_candidate_clip(
             "job_id": clean_job_id,
             "candidate_id": clean_cand_id,
             "file_path": final_mp4,
+            "thumbnail_path": thumb_file if has_thumb else None,
             "metadata": clip_meta,
             "cached": False,
         }

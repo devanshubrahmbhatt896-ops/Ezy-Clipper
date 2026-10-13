@@ -26,6 +26,24 @@ class Settings:
     DB_PATH: Path = DATA_DIR / "clipper.db"
     WHISPER_MODELS_DIR: Path = DATA_DIR / "models"
 
+    # User centralized video & project storage (Phase 21)
+    _user_profile: Path = Path(os.getenv("USERPROFILE") or Path.home()).resolve()
+    DEFAULT_STORAGE_ROOT: Path = _user_profile / "Videos" / "Clipper AI"
+    DOWNLOADS_DIR: Path = Path(
+        os.getenv("CLIPPER_DOWNLOADS_DIR", str(DEFAULT_STORAGE_ROOT / "Downloaded videos"))
+    ).resolve()
+    PROJECTS_DIR: Path = Path(
+        os.getenv("CLIPPER_PROJECTS_DIR", str(DEFAULT_STORAGE_ROOT / "Projects"))
+    ).resolve()
+
+    # Clip count controls (Phase 21)
+    DEFAULT_CLIPS_PER_JOB: int = int(os.getenv("DEFAULT_CLIPS_PER_JOB", "3"))
+    MIN_CLIPS_PER_JOB: int = 1
+    MAX_CLIPS_PER_JOB: int = int(os.getenv("MAX_CLIPS_PER_JOB", "30"))
+
+    # Hardware preference defaults (Phase 21)
+    DEFAULT_HARDWARE_PREFERENCE: str = os.getenv("HARDWARE_PREFERENCE", "auto")  # auto, cpu, gpu
+
     # Ingestion & resource limits
     MAX_UPLOAD_MB: int = int(os.getenv("MAX_UPLOAD_MB", "1000"))
     MAX_UPLOAD_BYTES: int = MAX_UPLOAD_MB * 1024 * 1024
@@ -36,7 +54,7 @@ class Settings:
     FFPROBE_TIMEOUT_SECONDS: int = 20
 
     # Validation constraints
-    ALLOWED_EXTENSIONS: set[str] = {".mp4", ".mov", ".webm"}
+    ALLOWED_EXTENSIONS: set[str] = {".mp4", ".mov", ".webm", ".mkv"}
     ALLOWED_DURATIONS: set[int] = {10, 20, 30, 45, 60}
     ALLOWED_ASPECT_RATIOS: set[str] = {"9:16", "1:1", "16:9"}
     ALLOWED_CAPTION_STYLES: set[str] = {"clean", "bold", "minimal", "none"}

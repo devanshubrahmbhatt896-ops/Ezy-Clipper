@@ -48,11 +48,28 @@ def parse_fps(r_frame_rate: str) -> float:
 
 def probe_video(file_path: Path) -> Dict[str, Any]:
     """Validate video file with FFprobe and extract stream metadata."""
+    if not isinstance(file_path, Path):
+        file_path = Path(file_path)
+
+    if file_path.is_dir():
+        raise MediaValidationError(
+            "INVALID_MEDIA_PATH",
+            f"Expected media file path, but received directory: '{file_path}'.",
+            "Provide a path to a regular video file, not a directory."
+        )
+
     if not file_path.exists():
         raise MediaValidationError(
             "FILE_NOT_FOUND",
-            "Uploaded file could not be found on disk.",
+            f"Uploaded file could not be found on disk: '{file_path}'.",
             "Please try uploading the file again."
+        )
+
+    if not file_path.is_file():
+        raise MediaValidationError(
+            "INVALID_MEDIA_PATH",
+            f"Expected regular file, but received special filesystem node: '{file_path}'.",
+            "Provide a valid regular video file."
         )
 
     ffprobe_bin = shutil.which("ffprobe")
