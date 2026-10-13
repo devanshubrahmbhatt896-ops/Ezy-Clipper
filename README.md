@@ -1,77 +1,152 @@
-# Clipper AI — Zero-Budget MVP Blueprint
+# Clipper AI — Local-First AI Video Clipping Studio
 
-A dependable, local-first AI clipping editor that turns long videos into short, vertical clips with synchronized captions, configurable duration targets, and natural-language directives on Windows.
+A dependable, 100% local Windows desktop application that turns long-form videos into vertical short clips with synchronized captions, configurable duration targets, natural-language directives, and custom thumbnail management.
 
----
-
-## 1. Product Overview & Architecture
-
-Clipper AI runs 100% on-device on your local Windows PC without third-party cloud GPUs, paid transcription APIs, or external data leaks:
-- **Frontend:** React 19 + Vite with responsive tactile dark-mode UI, live progress polling, and inline video player.
-- **Backend API:** Python FastAPI worker service bound strictly to `127.0.0.1:8000`.
-- **Media Ingestion & Validation:** Adapter-based pipeline supporting direct local file uploads, direct HTTP/HTTPS media URLs (with SSRF protections), and public YouTube URLs via the local media ingestion adapter.
-- **Speech Transcription:** `faster-whisper` (running locally on CPU int8 or CUDA) with word-level timestamps cached in `data/models/`.
-- **Candidate Selection:** Transparent heuristic scoring evaluating vocal energy, pause patterns, viral hooks, and keyword directives.
-- **Video Rendering:** Local FFmpeg pipeline with smart vertical 9:16 / 1:1 / 16:9 cropping and burn-in word-synced subtitles.
-- **Persistence & Workspace:** SQLite (`data/clipper.db`) and isolated per-job directories (`data/jobs/<job_id>/`).
+Operates entirely on-device with zero cloud GPU dependencies, no paid transcription APIs, and complete data privacy.
 
 ---
 
-## 2. System Prerequisites
+## 1. System Overview & Architecture
 
-Before starting, ensure the following tools are installed on your Windows machine:
+Clipper AI is engineered as a local-first system designed for Windows:
 
-1. **Python 3.11 – 3.14** (Tested and verified on Python 3.14.7).
-2. **Node.js 18+** (Tested on Node.js v24.19.0 with npm 11.17.0).
-3. **FFmpeg & FFprobe (Essential):** Must be available in system `PATH`.
-   - Install via Windows Package Manager:
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                      React 19 + Vite Frontend                          │
+│          (Responsive Dark-Mode UI, 7-Stage Telemetry, Player)          │
+│                      http://127.0.0.1:5173                             │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │ REST API & SSE / Polling
+┌───────────────────────────────────▼────────────────────────────────────┐
+│                       FastAPI Backend Service                          │
+│               (Background Worker, Hardware Dispatcher)                 │
+│                      http://127.0.0.1:8000                             │
+└──────────────┬────────────────────┬────────────────────┬───────────────┘
+               │                    │                    │
+┌──────────────▼─────┐ ┌────────────▼────────┐ ┌─────────▼──────────────┐
+│  Ingestion Engine  │ │ Transcription Model │ │   FFmpeg Render Engine │
+│ • Direct Upload    │ │ • faster-whisper    │ │ • 9:16 / 1:1 / 16:9    │
+│ • yt-dlp Adapter   │ │ • CPU (int8) / CUDA │ │ • Word Subtitles       │
+│ • SSRF-Guarded URL │ │ • Hardware Fallback │ │ • Keyframe Thumbnails  │
+└────────────────────┘ └─────────────────────┘ └────────────────────────┘
+```
+
+- **Frontend:** React 19 + Vite single-page dashboard featuring a dark-mode Vanilla CSS design system, live 7-stage pipeline progress polling, inline HTML5 video streaming, and modal editors.
+- **Backend Service:** Python FastAPI worker bound strictly to local loopback (`127.0.0.1:8000`), executing background processing jobs without blocking request handlers.
+- **Media Ingestion:** Dual-route ingestion supporting direct drag-and-drop local uploads, SSRF-protected direct HTTP/HTTPS media downloads, and an adapter for public YouTube videos with automatic 1080p format selection.
+- **Speech Transcription:** Local `faster-whisper` engine producing time-aligned words and segments, with dynamic hardware selection (`Auto`, `GPU`, or `CPU`) and graceful CPU fallback when CUDA DLLs are missing.
+- **Candidate Selection:** Transparent heuristic scoring algorithm that analyzes vocal cadence, speech density, hook openers, and user natural-language directives.
+- **Render Engine:** Local FFmpeg pipeline that exports optimized MP4 videos in 9:16 vertical, 1:1 square, or 16:9 landscape aspect ratios with burn-in synchronized subtitles (`Clean`, `Bold`, `Minimal`, or `None`).
+- **Thumbnail Management:** Automatic extraction of non-black representative keyframes, accompanied by a custom thumbnail editor supporting exact timestamp frame grabbing, user image uploads, and reset/regeneration.
+- **Project Storage:** Structured workspace management saving projects, downloaded source videos, rendered clips, and thumbnails in user-configurable directories with native Windows File Explorer integration.
+
+---
+
+## 2. Feature Matrix
+
+### Implemented & Verified
+- **Direct Video Upload:** Drag-and-drop ingestion of `.mp4`, `.mov`, `.webm`, and `.mkv` files (up to 1,000 MB and 2 hours) with strict FFprobe container validation.
+- **YouTube Ingestion:** Pre-download metadata inspection via official oEmbed, adaptive 1080p stream acquisition via yt-dlp, file size guardrail detection, and creator fallback instructions for restricted media.
+- **Local Speech Recognition:** Offline speech-to-text with `faster-whisper` (`small` model default) with word-level timestamps.
+- **Hardware Selection:** Configurable inference mode (`Auto`, `GPU`, `CPU`). Automatically checks for Windows CUDA runtime (`cublas64_12.dll`) and falls back safely to CPU int8 if unavailable.
+- **Configurable Clip Count:** Select preset counts (3, 5, 10, 15, 20) or specify custom targets (1 to 30 clips) per job.
+- **Duration Targeting:** Configurable window lengths covering 10s, 20s, 30s, 45s, and 60s clips.
+- **Natural-Language Instructions:** Deterministic prompt parser that prioritizes topics, hook openers, and fast-paced delivery without external LLM dependencies.
+- **Live 7-Stage Telemetry:** Visual tracking across `downloading` → `validating` → `transcribing` → `selecting` → `rendering` → `generating_thumbnails` → `finalizing` with measured progress and remaining time (ETA).
+- **Graceful Cancellation:** Cancel active processing jobs at any stage with immediate subprocess cleanup.
+- **Inline Video Previews:** Built-in HTML5 video player streaming rendered clips on-demand with aspect ratio switching and direct MP4 download links.
+- **Automatic & Custom Thumbnails:** Intelligent multi-point frame probing that ignores black frames, plus an interactive editor to scrub exact video timestamps or upload custom cover images.
+- **Project-First Management:** Create, list, switch, rename, edit hardware settings, and delete local projects.
+- **Windows File Explorer Integration:** One-click launch to reveal project directories, downloads, clips, and thumbnails in Windows Explorer with path containment security.
+- **Storage Maintenance Utility:** CLI tool (`backend/scripts/cleanup.py`) for disk auditing, failed workspace cleanup, and temporary artifact purging.
+
+### Current Limitations
+- **Restricted YouTube Sources:** Videos requiring authentication, age-verification, member access, or protected by DRM cannot be acquired via URL. Creators must export from YouTube Studio and use direct file upload.
+- **Speaker Centering:** Re-framing to vertical aspect ratio currently uses centered crop filters; facial recognition and dynamic multi-speaker pan-and-scan are planned for future phases.
+- **Cloud & Social Publishing:** No automated uploading to TikTok, YouTube Shorts, or Instagram. All outputs are saved locally as standard MP4 files.
+- **GPU Prerequisites on Windows:** GPU acceleration requires an NVIDIA GPU with CUDA 12 and `cublas64_12.dll` in PATH. Systems without this library automatically run on CPU.
+
+---
+
+## 3. Windows Prerequisites
+
+Before running Clipper AI, ensure the following prerequisites are installed:
+
+1. **Operating System:** Windows 10 or Windows 11 (64-bit).
+2. **Python:** Version 3.11 through 3.14 (Verified on Python 3.14).
+3. **Node.js:** Version 18+ with npm (Verified on Node.js v24 / npm 11).
+4. **FFmpeg & FFprobe (Required):** Must be installed and registered in your system `PATH`.
+   - Install using Windows Package Manager:
      ```powershell
      winget install Gyan.FFmpeg
      ```
-   - Or install via Chocolatey:
+   - Or install using Chocolatey:
      ```powershell
      choco install ffmpeg
      ```
-   - Verify installation in a fresh PowerShell window:
+   - Verify in a PowerShell window:
      ```powershell
      ffmpeg -version
      ffprobe -version
      ```
+5. **NVIDIA CUDA Toolkit (Optional for GPU Mode):** If utilizing GPU inference, install NVIDIA CUDA 12 Toolkit and verify that `cublas64_12.dll` is located in your system environment.
 
 ---
 
-## 3. Installation & Quick Start
+## 4. Installation & Setup
 
-### Step 1: Clone Repository & Create Virtual Environment
+### Clone Repository & Install Dependencies
+Open a PowerShell terminal in the project directory:
+
 ```powershell
-cd "D:\Clipper Ai"
-
-# Setup Python Virtual Environment
+# 1. Setup Backend Python Virtual Environment
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 cd ..
 
-# Setup Frontend Dependencies
+# 2. Setup Frontend Dependencies
 cd frontend
 npm install
 cd ..
 ```
 
-### Step 2: Configure Environment (Optional)
-Clipper AI works out-of-the-box with sensible defaults. To customize settings:
+---
+
+## 5. Configuration (`.env`)
+
+Clipper AI runs out of the box with default settings. To customize directories, limits, or models:
+
 ```powershell
 Copy-Item .env.example .env
 ```
-Key configuration options in `.env`:
-- `MAX_UPLOAD_MB`: Maximum file upload size in MB (default: `1000`).
-- `WHISPER_MODEL`: Model size (`tiny`, `base`, `small`, `medium`) (default: `small`).
-- `ENABLE_YOUTUBE_MEDIA_INGESTION`: Enable automatic local ingestion of eligible YouTube URLs (default: `true`).
 
-### Step 3: Launch Services
+### Key Configuration Options
 
-Use the automated PowerShell launcher from the project root:
+| Environment Variable | Default Value | Description |
+| :--- | :--- | :--- |
+| `APP_HOST` | `127.0.0.1` | Local loopback bind address |
+| `APP_PORT` | `8000` | Backend API port |
+| `FRONTEND_ORIGIN` | `http://127.0.0.1:5173` | Allowed CORS frontend origin |
+| `MAX_UPLOAD_MB` | `1000` | Maximum file upload size in megabytes |
+| `MAX_VIDEO_DURATION_SECONDS` | `7200` | Maximum video duration (2 hours) |
+| `DEFAULT_CLIPS_PER_JOB` | `3` | Default number of candidate clips per job |
+| `MAX_CLIPS_PER_JOB` | `30` | Upper limit for candidate clips per job |
+| `HARDWARE_PREFERENCE` | `auto` | Default inference mode (`auto`, `cpu`, `gpu`) |
+| `WHISPER_MODEL` | `small` | Local Whisper model (`tiny`, `base`, `small`, `medium`) |
+| `CLIPPER_DOWNLOADS_DIR` | `%USERPROFILE%\Videos\Clipper AI\Downloaded videos` | Centralized location for downloaded media |
+| `CLIPPER_PROJECTS_DIR` | `%USERPROFILE%\Videos\Clipper AI\Projects` | Root storage for local project workspaces |
+| `ENABLE_YOUTUBE_MEDIA_INGESTION`| `true` | Enable YouTube video download adapter |
+
+---
+
+## 6. Running the Application
+
+### Automated Launcher (Recommended)
+
+From the project root directory in PowerShell:
+
 ```powershell
 # Perform environment preflight checks without launching
 .\start-clipper.ps1 -CheckOnly
@@ -80,96 +155,220 @@ Use the automated PowerShell launcher from the project root:
 .\start-clipper.ps1
 ```
 
-The script verifies prerequisites, checks port availability, launches both services, and opens the frontend dashboard:
+The startup script validates prerequisites, verifies port availability, launches both services in separate terminal windows, and opens your default browser:
 - **Frontend Dashboard:** [http://127.0.0.1:5173](http://127.0.0.1:5173)
 - **Backend API Base:** [http://127.0.0.1:8000](http://127.0.0.1:8000)
-- **Interactive API Docs (Swagger):** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+- **Interactive Swagger Documentation:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 - **Health Endpoint:** [http://127.0.0.1:8000/api/health](http://127.0.0.1:8000/api/health)
 
-### Step 4: Stopping Services
-To cleanly terminate both services and free ports 8000 & 5173:
+### Stopping Services
+To terminate both background instances cleanly and free ports 8000 and 5173:
+
 ```powershell
 .\stop-clipper.ps1
 ```
 
----
+### Manual Service Execution
 
-## 4. Supported Ingestion Routes & Usage
+If running services in dedicated terminals manually:
 
-### Route A: Direct Video Upload (Primary & Most Dependable)
-- **Supported Formats:** `.mp4`, `.mov`, `.webm`, `.mkv` (up to 1000 MB and 2 hours).
-- **Workflow:** Drag and drop your video file onto the dropzone in the **Upload Video** tab. Configure target clip duration (10s, 20s, 30s, 45s, 60s), framing ratio (9:16, 1:1, 16:9), and subtitle preset (`Clean`, `Bold`, `Minimal`, `None`), then click **Generate Clips**.
-
-### Route B: Public YouTube URL Ingestion
-- **Supported Formats:** Standard watch URLs (`youtube.com/watch?v=...`), short links (`youtu.be/...`), Shorts (`youtube.com/shorts/...`), and embed links.
-- **Workflow:** Paste the URL into the **Import from URL** input. Clipper AI immediately inspects public metadata via official YouTube oEmbed. Click **Fetch & Clip** to automatically stream the eligible public video into your local workspace, extract speech, and generate candidate clips.
-- **Limitations & Creator Fallback:**
-  - Videos that are private, age-restricted, geoblocked, or require user authentication cannot be ingested via URL.
-  - In such cases, the UI displays clear diagnostic guidance and provides a **Drop matching source video here** dropzone so you can drop your master file exported from YouTube Studio directly into the workflow.
-
-### Route C: Direct HTTP/HTTPS Media URL
-- **Supported Formats:** Direct media files (`https://example.com/podcast.mp4`).
-- **Security:** Protected against SSRF; blocks localhost, link-local, private RFC 1918 subnets, and cloud metadata IPs.
-
----
-
-## 5. Data Storage, Lifecycle & Maintenance
-
-All persistent data is stored in the local `data/` directory (ignored by git):
-- `data/clipper.db`: SQLite database storing job statuses, candidate metadata, and configuration.
-- `data/jobs/<job_id>/`: Dedicated workspace per job containing:
-  - Ingested/uploaded master video file.
-  - Audio extraction cache (`audio.wav`).
-  - Transcript persistence (`transcript.json`).
-  - Ranked candidate clips (`candidates.json`).
-  - Rendered subtitle scripts and exported clips (`clips/`).
-- `data/models/`: Local cache directory where `faster-whisper` stores model weights. Downloaded once on the first run and reused offline.
-
-### Storage Inspection & Maintenance Utility
-To inspect disk usage or safely purge failed jobs:
+**Terminal 1 (Backend):**
 ```powershell
-# Safe disk audit (dry run)
-.\backend\.venv\Scripts\python.exe backend/scripts/cleanup.py --dry-run
-
-# Safely delete workspaces of failed jobs
-.\backend\.venv\Scripts\python.exe backend/scripts/cleanup.py --clean-failed
-
-# Clean temporary render artifacts without removing master videos
-.\backend\.venv\Scripts\python.exe backend/scripts/cleanup.py --clean-temp
-```
-*Note: Routine startup and normal operations never delete completed clips, model weights, or user databases.*
-
----
-
-## 6. Verification & Automated Test Suites
-
-All tests run locally without cloud dependencies:
-
-```powershell
-# 1. Full Backend Unit & Regression Suite (49 tests)
 cd backend
-.\.venv\Scripts\python.exe -m unittest discover -s tests
+.\.venv\Scripts\Activate.ps1
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+**Terminal 2 (Frontend):**
+```powershell
+cd frontend
+npm run dev -- --host 127.0.0.1 --port 5173
+```
+
+---
+
+## 7. User Workflow & Features
+
+### 1. Projects Management
+- Switch to the **Projects** tab to create dedicated project folders.
+- Each project creates an isolated storage directory containing subfolders:
+  - `clips/` — Exported MP4 videos and metadata.
+  - `sources/` — Copies of imported video files.
+  - `thumbnails/` — Thumbnail images.
+  - `project.json` — Project metadata and source associations.
+- Supports creating, renaming, editing settings, and deleting projects, with one-click **Open in File Explorer** integration.
+
+### 2. Video Ingestion
+- **Upload Video:** Drop any local `.mp4`, `.mov`, `.webm`, or `.mkv` file directly onto the dashboard.
+- **Import from URL:**
+  - Paste a public YouTube URL (`youtube.com/watch?v=...`, `youtu.be/...`, or `youtube.com/shorts/...`).
+  - Clipper AI queries the official YouTube oEmbed endpoint to display the title, author, and preview thumbnail.
+  - Clicking **Fetch & Clip** downloads the video using yt-dlp (preferring 1080p within a 1,000 MB ceiling), stores the master file in your centralized `Downloaded videos` folder, and queues the job.
+  - For direct video URLs (e.g. `https://example.com/stream.mp4`), SSRF protections validate the host and stream the media securely.
+
+### 3. Clip Configuration
+- **Target Clip Count:** Choose from presets (3, 5, 10, 15, 20) or specify a custom integer between 1 and 30.
+- **Target Durations:** Select one or more duration windows (10s, 20s, 30s, 45s, 60s).
+- **Aspect Ratio:** Choose `9:16` (Vertical / Shorts / Reels), `1:1` (Square), or `16:9` (Landscape).
+- **Subtitle Styling:** Choose subtitle burn-in presets: `Clean` (subtle outline), `Bold` (high-contrast punch), `Minimal` (compact lower third), or `None`.
+- **Hardware Preference:** Select `Auto` (recommended), `GPU (CUDA)`, or `CPU (Safe)`.
+- **Natural Language Directives:** Enter text instructions (e.g., *"Focus on the discussion about pricing and omit the introductions"*).
+
+### 4. Progress, Telemetry & Cancellation
+- The dashboard displays real-time updates across the 7 pipeline stages.
+- View measured stage progress, overall completion percentage, elapsed wall-clock seconds, and dynamic remaining time (ETA).
+- Click **Cancel Job** at any time to halt processing and clean up temporary workspaces.
+
+### 5. Review, Streaming & Export
+- Generated highlights are presented in ranked cards featuring heuristic quality scores, spoken text excerpts, and keyframe thumbnails.
+- Click **Watch Preview** to open the inline HTML5 streaming video player.
+- Click **Download Clip** to save the finished MP4 file.
+
+### 6. Custom Thumbnail Editor
+- Open the thumbnail editor modal on any clip card.
+- **Video Scrubber:** Scrub the video timeline to preview frames and click **Set as Thumbnail** to capture an exact frame using FFmpeg.
+- **Upload Custom Image:** Upload your own graphic (`.jpg`, `.png`, `.webp`); the backend scales and crops it to match the clip's aspect ratio.
+- **Regenerate / Reset:** Automatically re-scan alternative timestamps to reject dark frames, or restore the original keyframe.
+
+---
+
+## 8. Local Storage Architecture
+
+All persistent files are managed within standard, local Windows directories:
+
+```
+%USERPROFILE%\Videos\Clipper AI\
+├── Downloaded videos\             # Centralized repository of downloaded YouTube videos
+│   └── youtube_<video_id>.mp4
+└── Projects\                      # User projects root
+    └── <Project_Name>_<hash>\
+        ├── clips\                 # Rendered video clips
+        │   └── <candidate_id>\
+        │       ├── clip.mp4
+        │       ├── clip.json
+        │       └── thumbnail.jpg
+        ├── sources\               # Registered source videos
+        ├── thumbnails\            # Project-level thumbnail copies
+        └── project.json           # Project manifest
+```
+
+Temporary job data is stored in the local repository workspace (excluded from Git):
+- `data/clipper.db`: SQLite database storing jobs, clips, projects, and hardware history.
+- `data/jobs/<job_id>/`: Per-job temporary files (`audio.wav`, `transcript.json`, `candidates.json`).
+- `data/models/`: Local cache for `faster-whisper` neural network weights.
+
+---
+
+## 9. API Reference
+
+All endpoints are hosted locally at `http://127.0.0.1:8000`:
+
+### System & Health
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | Service health, FFmpeg/FFprobe availability, and model status |
+| `GET` | `/api/system/hardware` | GPU model, CUDA usability, and recommended inference mode |
+| `POST` | `/api/storage/open-folder` | Opens safe project, download, or clip folders in Windows Explorer |
+
+### Jobs & Ingestion
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/jobs` | Upload video file and queue clipping job |
+| `POST` | `/api/jobs/from-url` | Ingest video from direct URL or YouTube URL |
+| `POST` | `/api/youtube/inspect` | Inspect public YouTube video metadata via oEmbed |
+| `GET` | `/api/jobs/{job_id}` | Poll job status, pipeline stage, progress, and ETA |
+| `POST` | `/api/jobs/{job_id}/cancel` | Cancel an active processing job |
+| `GET` | `/api/jobs/{job_id}/transcript` | Retrieve generated speech transcript segments |
+| `GET` | `/api/jobs/{job_id}/candidates` | Retrieve ranked candidate clip definitions |
+
+### Clips & Playback
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/jobs/{job_id}/clips` | List rendered clips for a job |
+| `GET` | `/api/jobs/{job_id}/clips/{clip_id}/stream` | Stream rendered MP4 for inline HTML5 video playback |
+| `GET` | `/api/jobs/{job_id}/clips/{clip_id}/download` | Download rendered MP4 as file attachment |
+
+### Thumbnails
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/jobs/{job_id}/clips/{clip_id}/thumbnail` | Serve clip thumbnail image |
+| `GET` | `/api/jobs/{job_id}/clips/{clip_id}/thumbnail/status` | Get thumbnail generation status and file metadata |
+| `POST` | `/api/jobs/{job_id}/clips/{clip_id}/thumbnail/custom` | Extract custom thumbnail from exact video timestamp |
+| `POST` | `/api/jobs/{job_id}/clips/{clip_id}/thumbnail/upload` | Upload custom image file as clip thumbnail |
+| `POST` | `/api/jobs/{job_id}/clips/{clip_id}/thumbnail/reset` | Reset thumbnail back to default auto keyframe |
+| `POST` | `/api/jobs/{job_id}/clips/{clip_id}/thumbnail/regenerate` | Re-run automatic extraction to find alternate keyframe |
+
+### Projects
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/projects` | Create a new local project |
+| `GET` | `/api/projects` | List all local projects |
+| `GET` | `/api/projects/{project_id}` | Get project details, job list, and source media |
+| `PATCH` | `/api/projects/{project_id}` | Update project name or default hardware preference |
+| `DELETE` | `/api/projects/{project_id}` | Delete a project and its folder structure |
+
+---
+
+## 10. Verification & Test Suites
+
+The codebase includes automated test suites covering backend API contracts, video processing, hardware resolution, and frontend components:
+
+```powershell
+# 1. Run Complete Backend Unit & Regression Suite (82 tests)
+cd backend
+.\.venv\Scripts\Activate.ps1
+python -m unittest discover -s tests -p "test_*.py"
 cd ..
 
-# 2. Automated End-to-End Browser UI Suite (Headless Edge CDP)
-# Verifies dashboard load, YouTube metadata inspection, Fetch & Clip lock, progress bar, preview modal, and error states
-.\backend\.venv\Scripts\python.exe "C:\Users\Devanshu\.gemini\antigravity-ide\brain\5d8ca513-6b79-4755-bc0f-5e12174a7dbc\scratch\test_browser_automation.py"
-
-# 3. Frontend Lint (oxlint)
+# 2. Run Frontend API Unit Tests
 cd frontend
+npm test
+
+# 3. Run Frontend Code Linter
 npm run lint
 
-# 4. Frontend Production Build (vite build)
+# 4. Validate Production Frontend Build
 npm run build
 cd ..
 ```
 
 ---
 
-## 7. Troubleshooting & FAQ
+## 11. Maintenance & Storage Utility
 
-- **`ffprobe` or `ffmpeg` not found:** Ensure `ffmpeg` is installed and added to your user/system `PATH`. Run `ffmpeg -version` to confirm.
-- **Port 8000 or 5173 in use:** Run `.\stop-clipper.ps1` to terminate lingering processes, or run `Get-NetTCPConnection -LocalPort 8000` to find the owning process.
-- **Initial model download delay:** On the very first transcription, `faster-whisper` downloads the `small` model (~480 MB). Subsequent runs execute offline and immediately.
-- **PyAV compatibility on Python 3.14:** `faster-whisper>=1.2.1` and `av==19.0.1` are fully compatible and pinned in `backend/requirements.txt`.
-- **Server Binding Security:** Clipper AI is strictly configured for local loopback on `127.0.0.1`. Do not expose ports 8000 or 5173 to public networks without authentication.
+Clipper AI includes a dedicated script to audit storage and clean up obsolete files safely:
+
+```powershell
+# Perform a dry-run storage audit without deleting files
+.\backend\.venv\Scripts\python.exe backend/scripts/cleanup.py --dry-run
+
+# Safely delete workspaces of failed jobs
+.\backend\.venv\Scripts\python.exe backend/scripts/cleanup.py --clean-failed
+
+# Purge intermediate render artifacts while keeping master media intact
+.\backend\.venv\Scripts\python.exe backend/scripts/cleanup.py --clean-temp
+
+# Clean a specific job workspace
+.\backend\.venv\Scripts\python.exe backend/scripts/cleanup.py --clean-job <job_id>
+```
+
+---
+
+## 12. Security & Privacy Architecture
+
+- **100% Local Processing:** Audio streams and video frames never leave your local machine.
+- **Loopback Binding:** FastAPI and Vite bind exclusively to `127.0.0.1` by default to prevent unauthorized access across local network interfaces.
+- **SSRF Protection:** URL ingestion rejects private IP ranges (RFC 1918), loopback addresses, link-local subnets, and cloud metadata endpoints (`169.254.169.254`).
+- **Command Injection Prevention:** All FFmpeg, FFprobe, and system commands are executed using argument arrays through Python's `subprocess` module; shell command string concatenation is strictly prohibited.
+- **Path Traversal Protection:** Project folder operations, thumbnail serving, and Windows Explorer launches validate that resolved paths are contained within approved application storage roots.
+- **Input Validation:** User-provided directives are parsed deterministically as text matching rules and are never executed as code or system commands.
+
+---
+
+## 13. Troubleshooting & FAQ
+
+- **`ffmpeg` or `ffprobe` is not recognized:** Ensure FFmpeg is installed and the directory containing `ffmpeg.exe` and `ffprobe.exe` is added to your Windows user or system `PATH`. Restart your terminal after installing.
+- **Port 8000 or 5173 is already in use:** Run `.\stop-clipper.ps1` to stop lingering instances, or inspect listening ports using `Get-NetTCPConnection -LocalPort 8000`.
+- **First transcription delay:** On the initial run, `faster-whisper` downloads the model weights (~480 MB for `small`). Subsequent transcriptions run fully offline from the local cache.
+- **CUDA / GPU mode fallback:** If you select `GPU (CUDA)` but your system lacks `cublas64_12.dll`, the application alerts you with an actionable warning. Using `Auto` will smoothly use CPU int8 mode with fast multi-threaded execution.
+- **Black video frames in thumbnails:** The automatic thumbnail extractor evaluates multiple candidate timestamps (20%, 35%, 50%, 65%, 80% of clip duration) using FFmpeg's `blackdetect` filter to skip black intro screens. You can also pick an exact frame using the **Custom Thumbnail Editor**.
