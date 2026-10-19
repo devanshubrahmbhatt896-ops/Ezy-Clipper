@@ -198,3 +198,24 @@ def probe_video(file_path: Path) -> Dict[str, Any]:
         "has_audio": has_audio,
         "audio_codec": audio_codec,
     }
+
+
+def compute_source_identity(file_path: Path) -> str:
+    """
+    Generate a deterministic source identity token based on file size and high-resolution modification time.
+    Format: '<size_bytes>_<mtime_ns>'
+    Returns empty string if file does not exist or stat fails.
+
+    Trade-off note:
+    Computing a cryptographic hash (e.g. SHA-256) on multi-gigabyte video files requires tens of seconds of disk I/O
+    on every cache validation. In contrast, size + high-resolution nanosecond modification time via os.stat
+    is instantaneous (<0.1 ms), non-blocking, and reliably changes whenever a source file is replaced, overwritten,
+    or re-encoded.
+    """
+    try:
+        p = Path(file_path).resolve()
+        st = p.stat()
+        mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+        return f"{st.st_size}_{mtime_ns}"
+    except Exception:
+        return ""

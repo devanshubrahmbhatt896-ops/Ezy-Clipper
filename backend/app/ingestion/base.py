@@ -83,7 +83,7 @@ def check_disk_space(
     min_mb = (
         min_free_mb
         if min_free_mb is not None
-        else getattr(settings, "INGESTION_MIN_DISK_FREE_MB", 2048)
+        else getattr(settings, "INGESTION_MIN_DISK_FREE_MB", 250)
     )
     min_free_bytes = min_mb * 1024 * 1024
 
@@ -99,7 +99,13 @@ def check_disk_space(
         # Proceed safely if filesystem does not support disk_usage in test environments
         return
 
-    needed_bytes = max(min_free_bytes, required_bytes + (50 * 1024 * 1024))
+    if min_free_mb is not None:
+        needed_bytes = max(min_free_bytes, required_bytes + (50 * 1024 * 1024))
+    else:
+        # Baseline buffer when required_bytes is not specified, or required_bytes + safety margin
+        safety_margin = 50 * 1024 * 1024
+        needed_bytes = max(min_free_bytes, required_bytes + safety_margin) if required_bytes == 0 else (required_bytes + safety_margin)
+
     if free_bytes < needed_bytes:
         free_mb = free_bytes // (1024 * 1024)
         needed_mb = needed_bytes // (1024 * 1024)
@@ -107,6 +113,32 @@ def check_disk_space(
             "INSUFFICIENT_DISK_SPACE",
             f"Insufficient disk space in workspace: {free_mb} MB available, requires at least {needed_mb} MB.",
             "Free up disk space on the storage drive and try again.",
+        )
+
+
+def check_runtime_free_space(dest_dir: Path, min_buffer_bytes: int = 50 * 1024 * 1024) -> None:
+    """
+    Actively inspect available free disk space on the storage drive during streaming writes.
+    Raises IngestionError('INSUFFICIENT_DISK_SPACE') if available free space drops below min_buffer_bytes.
+    """
+    dest_dir_resolved = dest_dir.resolve()
+    target = dest_dir_resolved
+    while not target.exists() and target.parent != target:
+        target = target.parent
+
+    try:
+        usage = shutil.disk_usage(target)
+        free_bytes = usage.free
+    except Exception:
+        return
+
+    if free_bytes < min_buffer_bytes:
+        free_mb = free_bytes // (1024 * 1024)
+        req_mb = min_buffer_bytes // (1024 * 1024)
+        raise IngestionError(
+            "INSUFFICIENT_DISK_SPACE",
+            f"Disk space exhausted during media transfer: only {free_mb} MB remaining (safety buffer requires at least {req_mb} MB).",
+            "Free up disk space on the target storage drive and try again.",
         )
 
 

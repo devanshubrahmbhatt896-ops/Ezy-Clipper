@@ -1,5 +1,5 @@
 """
-Media Ingestion Subsystem for Clipper AI.
+Media Ingestion Subsystem for Ezy-Clipper.
 
 Provides modular, resource-guarded adapters for retrieving local or direct
 media files into job workspaces without modifying the downstream transcription

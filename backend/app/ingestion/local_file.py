@@ -123,8 +123,8 @@ class LocalFileAdapter(BaseMediaIngestionAdapter):
                 "Provide a video file containing media content.",
             )
 
-        if size_bytes > settings.MAX_UPLOAD_BYTES:
-            max_mb = settings.MAX_UPLOAD_MB
+        if settings.MAX_UPLOAD_BYTES is not None and size_bytes > settings.MAX_UPLOAD_BYTES:
+            max_mb = settings.MAX_UPLOAD_MB or (settings.MAX_UPLOAD_BYTES // (1024 * 1024))
             file_mb = size_bytes // (1024 * 1024)
             raise IngestionError(
                 "FILE_TOO_LARGE",
@@ -159,8 +159,8 @@ class LocalFileAdapter(BaseMediaIngestionAdapter):
                 "Provide a video file containing media content.",
             )
 
-        if size_bytes > settings.MAX_UPLOAD_BYTES:
-            max_mb = settings.MAX_UPLOAD_MB
+        if settings.MAX_UPLOAD_BYTES is not None and size_bytes > settings.MAX_UPLOAD_BYTES:
+            max_mb = settings.MAX_UPLOAD_MB or (settings.MAX_UPLOAD_BYTES // (1024 * 1024))
             file_mb = size_bytes // (1024 * 1024)
             raise IngestionError(
                 "FILE_TOO_LARGE",

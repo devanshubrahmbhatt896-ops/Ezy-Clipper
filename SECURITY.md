@@ -27,8 +27,8 @@
 - Block localhost, loopback, private (RFC 1918), link-local, carrier-grade NAT, and reserved IP ranges (IPv4 & IPv6).
 - SafeHTTPConnection and SafeHTTPSConnection bind directly to pre-validated IP addresses to prevent DNS rebinding attacks.
 - Re-validate every redirect target destination against SSRF policies (capped at 3 redirects).
-- Reject non-video content types early (e.g. text/html, application/json) and reject unsupported streaming platforms (YouTube, TikTok, Instagram) with honest guidance.
-- Enforce stream chunk byte limit during download (`MAX_UPLOAD_BYTES`); abort immediately if exceeded.
+- Stream data in bounded chunks (64 KB / 1 MB) directly to temporary files, preventing RAM exhaustion.
+- Enforce proactive and runtime disk-space safeguards (`INGESTION_MIN_DISK_FREE_MB` safety buffer); abort safely with `INSUFFICIENT_DISK_SPACE` if storage is exhausted.
 - Enforce connection and read timeouts.
 - Use temporary file publication (`download.tmp` -> target file) and safely delete temporary files on any failure.
 - Do not accept arbitrary URLs as direct local paths.
@@ -45,7 +45,7 @@
 - Respect applicable law and the source platform's terms.
 - Do not imply that all YouTube URLs are downloadable.
 - Official YouTube APIs (YouTube Data API v3 and oEmbed) permit public metadata inspection, but explicitly prohibit downloading, caching, or creating derivative works from raw audiovisual streams without explicit written consent.
-- Clipper AI does NOT include unofficial downloaders, scraper ciphers, or DRM-circumvention tools.
+- Ezy-Clipper does NOT include unofficial downloaders, scraper ciphers, or DRM-circumvention tools.
 - Offer direct upload for files the user has permission to process (e.g., downloaded by creators from YouTube Studio).
 - Do not implement DRM circumvention, authentication bypass, or cookie extraction.
 

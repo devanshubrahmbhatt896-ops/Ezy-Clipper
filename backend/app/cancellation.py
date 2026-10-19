@@ -19,12 +19,13 @@ class JobCancelledError(Exception):
 
 
 class CancellationRegistry:
-    """Thread-safe registry of cancellation events and active subprocesses keyed by job_id."""
+    """Thread-safe registry of cancellation events, active subprocesses, and active renders keyed by job_id."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._cancel_events: Dict[str, threading.Event] = {}
         self._active_processes: Dict[str, Set[subprocess.Popen]] = {}
+        self._active_renders: Dict[str, Set[str]] = {}
         self._cancelled_jobs: Set[str] = set()
 
     def get_or_create_cancel_event(self, job_id: str) -> threading.Event:
@@ -55,6 +56,34 @@ class CancellationRegistry:
             procs = self._active_processes.get(job_id)
             if procs and proc in procs:
                 procs.discard(proc)
+                if not procs:
+                    self._active_processes.pop(job_id, None)
+
+    def register_render(self, job_id: str, candidate_id: str):
+        with self._lock:
+            if job_id not in self._active_renders:
+                self._active_renders[job_id] = set()
+            self._active_renders[job_id].add(candidate_id)
+
+    def unregister_render(self, job_id: str, candidate_id: str):
+        with self._lock:
+            renders = self._active_renders.get(job_id)
+            if renders:
+                renders.discard(candidate_id)
+                if not renders:
+                    self._active_renders.pop(job_id, None)
+
+    def has_active_renders(self, job_id: str) -> bool:
+        with self._lock:
+            return bool(self._active_renders.get(job_id))
+
+    def has_active_processes(self, job_id: str) -> bool:
+        with self._lock:
+            return bool(self._active_processes.get(job_id))
+
+    def has_active_work(self, job_id: str) -> bool:
+        with self._lock:
+            return bool(self._active_processes.get(job_id)) or bool(self._active_renders.get(job_id))
 
     def request_cancellation(self, job_id: str) -> bool:
         """
@@ -79,7 +108,7 @@ class CancellationRegistry:
                 if proc.poll() is None:
                     proc.terminate()
             except Exception as exc:
-                logger.warning("Error terminating process for job %s: %exc", job_id, exc)
+                logger.warning("Error terminating process for job %s: %s", job_id, exc)
 
         # Brief grace period, then force kill if still alive
         if procs_to_terminate:
@@ -93,10 +122,29 @@ class CancellationRegistry:
 
         return True
 
-    def clear_job(self, job_id: str):
+    def clear_job(self, job_id: str, force: bool = False) -> bool:
+        """
+        Safely clean up cancellation event, process tracking, and cancelled flag
+        once all active processes and render tasks have stopped.
+        """
         with self._lock:
+            if not force:
+                procs = self._active_processes.get(job_id)
+                renders = self._active_renders.get(job_id)
+                if procs or renders:
+                    logger.debug(
+                        "clear_job deferred for %s (active procs=%s, active renders=%s)",
+                        job_id,
+                        bool(procs),
+                        bool(renders),
+                    )
+                    return False
+
             self._cancel_events.pop(job_id, None)
             self._active_processes.pop(job_id, None)
+            self._active_renders.pop(job_id, None)
+            self._cancelled_jobs.discard(job_id)
+            return True
 
 
 cancellation_registry = CancellationRegistry()

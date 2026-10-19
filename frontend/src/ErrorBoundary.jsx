@@ -11,7 +11,7 @@ export class ErrorBoundary extends React.Component {
   }
 
   componentDidCatch(error, errorInfo) {
-    console.error('Clipper AI Frontend ErrorBoundary caught an error:', error, errorInfo);
+    console.error('Ezy-Clipper Frontend ErrorBoundary caught an error:', error, errorInfo);
     this.setState({ errorInfo });
   }
 

@@ -216,6 +216,9 @@ def test_api_and_pipeline():
     server_proc = None
 
     try:
+        orig_data_dir = settings.DATA_DIR
+        orig_jobs_dir = settings.JOBS_DIR
+        orig_db_path = settings.DB_PATH
         test_data_dir = test_dir / "test_data"
         test_data_dir.mkdir(parents=True, exist_ok=True)
         settings.DATA_DIR = test_data_dir
@@ -385,6 +388,9 @@ def test_api_and_pipeline():
         if server_proc:
             server_proc.terminate()
             server_proc.wait()
+        settings.DATA_DIR = orig_data_dir
+        settings.JOBS_DIR = orig_jobs_dir
+        settings.DB_PATH = orig_db_path
         shutil.rmtree(test_dir, ignore_errors=True)
 
 

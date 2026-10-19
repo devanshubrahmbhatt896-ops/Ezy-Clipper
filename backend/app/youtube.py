@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from app.config import settings
 
-logger = logging.getLogger("clipper.youtube")
+logger = logging.getLogger("ezy_clipper.youtube")
 
 # Standard 11-character YouTube video identifier pattern
 YOUTUBE_ID_REGEX = re.compile(r"^[a-zA-Z0-9_-]{11}$")
@@ -51,7 +51,7 @@ MEDIA_ACCESS_EXPLANATION = (
 )
 
 SUPPORTED_ACTION_GUIDANCE = (
-    "To edit this video with Clipper AI: If you are the content creator or have permission, "
+    "To edit this video with Ezy-Clipper: If you are the content creator or have permission, "
     "download the original video file directly from YouTube Studio (or your local media archive) "
     "and upload it via the File Upload tab. Direct video file uploads and self-hosted direct video "
     "URLs remain fully supported."
@@ -154,7 +154,7 @@ def fetch_youtube_oembed_metadata(
 
     req = urllib.request.Request(
         oembed_url,
-        headers={"User-Agent": "ClipperAI/1.0 (local media inspection)"},
+        headers={"User-Agent": "Ezy-Clipper/1.0 (local media inspection)"},
     )
 
     try:
@@ -197,7 +197,7 @@ def fetch_youtube_data_api_metadata(
 
     req = urllib.request.Request(
         api_url,
-        headers={"User-Agent": "ClipperAI/1.0 (local media inspection)"},
+        headers={"User-Agent": "Ezy-Clipper/1.0 (local media inspection)"},
     )
 
     try:

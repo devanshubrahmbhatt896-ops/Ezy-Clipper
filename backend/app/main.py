@@ -1,14 +1,17 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -29,7 +32,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from app.cancellation import cancellation_registry
+from app.capabilities import audit_system_capabilities, run_startup_capability_audit
 from app.config import settings
+from app.cuda_manager import check_cuda_dependencies, cuda_installer, verify_cuda_inference
 from app.hardware import get_hardware_info_dict
 from app.jobs import (
     cleanup_job_workspace,
@@ -37,13 +42,42 @@ from app.jobs import (
     get_job_source_dir,
     process_job_pipeline,
 )
+from app.ingestion.base import (
+    IngestionError,
+    check_cancellation,
+    check_disk_space,
+    check_runtime_free_space,
+)
+from app.export_package import (
+    ExportPackageError,
+    create_export_package,
+    generate_export_manifest,
+)
 from app.media import sanitize_filename
-from app.render import RenderError, find_source_video_path, render_candidate_clip
+from app.render import (
+    RenderError,
+    find_source_video_path,
+    invalidate_job_clips_cache,
+    render_candidate_clip,
+    resolve_candidate_clip_path,
+)
+from app.storage_cleaner import (
+    clean_storage_artifacts,
+    get_storage_stats,
+)
+from app.transcription import save_transcript_atomic, validate_and_normalize_segments
+from app.candidate_selection import select_and_persist_candidates
 from app.schemas import (
     CandidateClip,
     CandidateSummary,
     CandidatesResponse,
+    ClipMetadataUpdateRequest,
     ClipsListResponse,
+    CUDACancelResponse,
+    CUDADependencyStatusResponse,
+    CUDAInstallStatusResponse,
+    CUDAInstallTriggerResponse,
+    CUDAVerifyResponse,
     CustomThumbnailRequest,
     ErrorDetail,
     ErrorResponse,
@@ -59,32 +93,90 @@ from app.schemas import (
     ProjectListResponse,
     ProjectResponse,
     ProjectUpdate,
+    RenderClipRequest,
+    RenderClipResponse,
     RenderedClipItem,
+    ReselectCandidatesRequest,
+    StorageCleanupRequest,
+    StorageCleanupResponse,
+    StorageStatsResponse,
+    SystemCapabilitiesResponse,
     ThumbnailResponse,
     ThumbnailStatusResponse,
     TranscriptResponse,
     TranscriptSummary,
+    TranscriptUpdateRequest,
     VideoMetadata,
     YouTubeInspectRequest,
     YouTubeMetadataResponse,
+    EditorClip,
+    EditorCrop,
+    EditorGenerateCaptionsRequest,
+    EditorImportClipRequest,
+    EditorMediaAsset,
+    EditorMediaUploadResponse,
+    EditorProjectCreateRequest,
+    EditorProjectListResponse,
+    EditorProjectModel,
+    EditorProjectUpdateRequest,
+    EditorSRTImportRequest,
+    EditorTextElement,
+    EditorTrack,
+    EditorTransform,
+    EditorRenderCancelResponse,
+    EditorRenderJobCreateRequest,
+    EditorRenderJobListResponse,
+    EditorRenderJobModel,
+    EditorRenderSettings,
 )
 from app.storage import (
     cancel_job_in_db,
     count_active_jobs,
+    create_editor_project,
+    create_editor_render_job,
     create_job,
     create_project,
+    delete_editor_project,
     delete_project,
     get_clip_thumbnail_record,
+    get_editor_project,
+    get_editor_render_job,
     get_iso_now,
     get_job,
     get_project,
     init_db,
     is_safe_project_dir,
+    list_editor_projects,
+    list_editor_render_jobs,
     list_project_thumbnails,
     list_projects,
     recover_interrupted_jobs,
     save_clip_thumbnail_record,
+    update_editor_project,
+    update_editor_render_job,
     update_project,
+)
+from app.composition import (
+    CompositionError,
+    execute_multitrack_render,
+    validate_composition_request,
+)
+from app.editor import (
+    EditorError,
+    calculate_source_time,
+    duplicate_clip,
+    export_text_elements_to_srt,
+    generate_captions_from_job_transcript,
+    get_campaign_presets,
+    merge_text_elements,
+    move_clip,
+    parse_srt_to_text_elements,
+    probe_and_register_media_asset,
+    register_ai_clip_media_asset,
+    split_clip,
+    split_text_element,
+    trim_clip,
+    validate_editor_media_path,
 )
 from app.thumbnails import (
     convert_uploaded_image_to_thumbnail,
@@ -92,6 +184,7 @@ from app.thumbnails import (
     extract_source_candidate_thumbnail,
 )
 from app.youtube import inspect_youtube_source, is_youtube_url
+
 
 
 @asynccontextmanager
@@ -103,11 +196,13 @@ async def lifespan(app: FastAPI):
     settings.JOBS_DIR.mkdir(parents=True, exist_ok=True)
     settings.DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     settings.PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    # Automatic background startup capability audit (non-blocking)
+    run_startup_capability_audit()
     yield
 
 
 app = FastAPI(
-    title="Clipper AI Backend",
+    title="Ezy-Clipper Backend",
     description="Local-first video clipping API",
     version="0.2.0",
     lifespan=lifespan,
@@ -197,15 +292,41 @@ def is_storage_writable(data_dir: Path) -> bool:
         return False
 
 
-@app.get("/")
-def read_root():
+@app.get("/api")
+def api_info():
     return {
-        "name": "Clipper AI API",
+        "name": "Ezy-Clipper API",
+        "version": "0.2.0",
         "status": "online",
         "health": "/api/health",
         "jobs": "/api/jobs",
         "docs": "/docs",
     }
+
+
+@app.get("/")
+@app.get("/index.html")
+def read_root():
+    frontend_dist_index = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist" / "index.html"
+    if frontend_dist_index.is_file():
+        return FileResponse(frontend_dist_index)
+    return api_info()
+
+
+@app.get("/favicon.svg")
+def get_favicon():
+    fav = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist" / "favicon.svg"
+    if fav.is_file():
+        return FileResponse(fav)
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Favicon not found")
+
+
+@app.get("/icons.svg")
+def get_icons():
+    ic = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist" / "icons.svg"
+    if ic.is_file():
+        return FileResponse(ic)
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Icons not found")
 
 
 @app.get("/api/health", response_model=HealthResponse)
@@ -214,15 +335,22 @@ def get_health() -> HealthResponse:
     ffprobe_ok = is_executable_available("ffprobe")
     storage_ok = is_storage_writable(settings.DATA_DIR)
 
+    model_cached = False
+    if settings.WHISPER_MODELS_DIR.exists():
+        matches = list(settings.WHISPER_MODELS_DIR.glob(f"*{settings.WHISPER_MODEL}*"))
+        model_cached = len(matches) > 0
+
     all_healthy = ffmpeg_ok and ffprobe_ok and storage_ok
     status_str = "ok" if all_healthy else "degraded"
 
     return HealthResponse(
         status=status_str,
+        version="0.2.0",
         ffmpeg_available=ffmpeg_ok,
         ffprobe_available=ffprobe_ok,
         storage_writable=storage_ok,
         transcription_model=settings.WHISPER_MODEL,
+        model_cached=model_cached,
     )
 
 
@@ -318,6 +446,7 @@ async def create_job_endpoint(
     project_id: Optional[str] = Form(None),
     target_clip_count: Optional[int] = Form(3),
     hardware_preference: Optional[str] = Form("auto"),
+    smart_framing: Optional[bool] = Form(True),
 ):
     """Receive video file upload, stream to isolated workspace, and trigger validation."""
     # 0. Validate project and clip count inputs (Phase 21)
@@ -439,16 +568,36 @@ async def create_job_endpoint(
     safe_filename = sanitize_filename(raw_filename)
     target_path = source_dir / safe_filename
 
-    # 5. Stream upload to disk while enforcing size limit
+    # 5. Stream upload to disk with runtime disk space safeguards (unbounded streaming)
     bytes_written = 0
+    estimated_size = getattr(file, "size", None)
+    if estimated_size and estimated_size > 0:
+        try:
+            from app.ingestion.base import check_disk_space
+            check_disk_space(source_dir, required_bytes=estimated_size)
+        except IngestionError as err:
+            cleanup_job_workspace(job_id)
+            raise HTTPException(
+                status_code=getattr(status, "HTTP_507_INSUFFICIENT_STORAGE", 507),
+                detail={"code": err.code, "message": err.message, "action": err.action},
+            )
+        except Exception:
+            pass
+
+    chunks_since_check = 0
     try:
+        from app.ingestion.base import check_runtime_free_space
+
         with open(target_path, "wb") as out_file:
             while True:
                 chunk = await file.read(settings.CHUNK_SIZE_BYTES)
                 if not chunk:
                     break
                 bytes_written += len(chunk)
-                if bytes_written > settings.MAX_UPLOAD_BYTES:
+                chunks_since_check += 1
+
+                # Check optional explicit admin limit if configured
+                if settings.MAX_UPLOAD_BYTES is not None and bytes_written > settings.MAX_UPLOAD_BYTES:
                     out_file.close()
                     cleanup_job_workspace(job_id)
                     raise HTTPException(
@@ -459,9 +608,43 @@ async def create_job_endpoint(
                             "action": f"Ensure your file is smaller than {settings.MAX_UPLOAD_MB} MB.",
                         },
                     )
+
                 out_file.write(chunk)
+
+                # Periodic runtime disk space check during streaming (every ~32 MB)
+                if chunks_since_check >= 32:
+                    chunks_since_check = 0
+                    try:
+                        check_runtime_free_space(source_dir)
+                    except IngestionError as err:
+                        out_file.close()
+                        cleanup_job_workspace(job_id)
+                        raise HTTPException(
+                            status_code=getattr(status, "HTTP_507_INSUFFICIENT_STORAGE", 507),
+                            detail={"code": err.code, "message": err.message, "action": err.action},
+                        )
+
     except HTTPException:
         raise
+    except OSError as err:
+        cleanup_job_workspace(job_id)
+        if getattr(err, "errno", None) in (28,):  # ENOSPC
+            raise HTTPException(
+                status_code=getattr(status, "HTTP_507_INSUFFICIENT_STORAGE", 507),
+                detail={
+                    "code": "INSUFFICIENT_DISK_SPACE",
+                    "message": "Disk space exhausted while writing uploaded media to storage.",
+                    "action": "Free up disk space on the storage drive and try again.",
+                },
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "UPLOAD_IO_ERROR",
+                "message": f"Failed while saving upload to disk: {err}",
+                "action": "Check disk space and try again.",
+            },
+        )
     except Exception as exc:
         cleanup_job_workspace(job_id)
         raise HTTPException(
@@ -500,6 +683,7 @@ async def create_job_endpoint(
         instructions=cleaned_instructions,
         target_clip_count=clip_count_val,
         hardware_mode=hw_pref,
+        smart_framing=bool(smart_framing if smart_framing is not None else True),
         status="validating",
         stage="Validating media with FFprobe",
         message="Video received and queued for stream inspection.",
@@ -591,8 +775,13 @@ async def create_job_from_url_endpoint(
         adapter = registry.get_adapter_or_raise(request_data.url)
         adapter.probe_metadata(request_data.url)
     except IngestionError as err:
+        status_code = (
+            getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
+            if err.code == "FILE_TOO_LARGE"
+            else status.HTTP_422_UNPROCESSABLE_CONTENT
+        )
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=status_code,
             detail={
                 "code": err.code,
                 "message": err.message,
@@ -677,6 +866,7 @@ async def create_job_from_url_endpoint(
         instructions=cleaned_instructions,
         target_clip_count=clip_count_val,
         hardware_mode=hw_pref,
+        smart_framing=bool(request_data.smart_framing if request_data.smart_framing is not None else True),
         status="downloading",
         stage="Downloading video from URL",
         message="Video URL accepted and queued for download.",
@@ -798,6 +988,7 @@ def get_job_endpoint(job_id: str):
         hardware_mode=job_record.get("hardware_mode") or "cpu",
         actual_device=job_record.get("actual_device") or "cpu",
         actual_compute_type=job_record.get("actual_compute_type") or "int8",
+        smart_framing=bool(job_record.get("smart_framing", True)),
         cancellation_reason=job_record.get("cancellation_reason"),
         metadata=video_meta,
         transcript=transcript_summary,
@@ -877,6 +1068,123 @@ def get_transcript_endpoint(job_id: str):
         )
 
 
+@app.put(
+    "/api/jobs/{job_id}/transcript",
+    response_model=TranscriptResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+    },
+)
+def update_transcript_endpoint(
+    job_id: str,
+    request_data: TranscriptUpdateRequest,
+):
+    """
+    Update and persist edited speech segments and words for a job.
+    Supports optimistic concurrency version checks and invalidates stale clip renders.
+    """
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    job_record = get_job(clean_job_id)
+    if not job_record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "JOB_NOT_FOUND",
+                "message": f"Job with ID '{job_id}' does not exist.",
+                "action": "Verify the job ID or submit a new upload.",
+            },
+        )
+
+    job_status = job_record.get("status")
+    if job_status in ("queued", "validating", "transcribing"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "TRANSCRIPTION_NOT_READY",
+                "message": f"Cannot edit transcript while job is in stage '{job_record.get('stage')}'.",
+                "action": "Wait for speech transcription to complete before making edits.",
+            },
+        )
+
+    transcript_file = get_job_dir(clean_job_id) / "transcript.json"
+    if not transcript_file.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "TRANSCRIPT_NOT_FOUND",
+                "message": "Original transcript file could not be found on disk.",
+                "action": "Re-run the job transcription before editing.",
+            },
+        )
+
+    try:
+        with open(transcript_file, "r", encoding="utf-8") as f:
+            existing_data = json.load(f)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "TRANSCRIPT_READ_ERROR",
+                "message": f"Failed reading current transcript file: {exc}",
+                "action": "Verify filesystem permissions and retry.",
+            },
+        )
+
+    # Optimistic concurrency check: if client provided a version, ensure it matches
+    current_version = int(existing_data.get("version") or 1)
+    if request_data.version is not None and request_data.version != current_version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "VERSION_CONFLICT",
+                "message": (
+                    f"Transcript was modified by another session (expected version {request_data.version}, "
+                    f"current version is {current_version})."
+                ),
+                "action": "Reload the transcript to inspect recent changes before saving.",
+            },
+        )
+
+    # Validate and normalize incoming segments
+    raw_segments = [s.model_dump() for s in request_data.segments]
+    meta = job_record.get("metadata") or {}
+    source_duration = float(meta.get("duration_seconds", 0.0))
+    normalized_segs = validate_and_normalize_segments(
+        raw_segments, video_duration=source_duration if source_duration > 0 else None
+    )
+
+    if not normalized_segs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "EMPTY_TRANSCRIPT",
+                "message": "Transcript update must contain at least one valid speech segment.",
+                "action": "Ensure speech text and timestamps are non-empty.",
+            },
+        )
+
+    # Bump version and update timestamp
+    new_version = current_version + 1
+    now_iso = datetime.now(timezone.utc).isoformat()
+    existing_data["version"] = new_version
+    existing_data["updated_at"] = now_iso
+    existing_data["segments"] = normalized_segs
+
+    # Atomically save transcript.json
+    save_transcript_atomic(existing_data, transcript_file)
+
+    # Invalidate stale rendered clip cache so re-renders pick up edited words
+    invalidated_count = invalidate_job_clips_cache(clean_job_id)
+    logger.info(
+        f"Transcript for job {clean_job_id} updated to version {new_version} ({len(normalized_segs)} segments). "
+        f"Invalidated {invalidated_count} cached clip renders."
+    )
+
+    return TranscriptResponse(**existing_data)
+
+
 @app.get(
     "/api/jobs/{job_id}/candidates",
     response_model=CandidatesResponse,
@@ -947,9 +1255,242 @@ def get_candidates_endpoint(job_id: str):
         )
 
 
+@app.patch(
+    "/api/jobs/{job_id}/clips/{candidate_id}/metadata",
+    response_model=CandidateClip,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def update_clip_metadata_endpoint(job_id: str, candidate_id: str, req: ClipMetadataUpdateRequest):
+    """Update editable creator metadata (title, description, hashtags, target platform) for a clip."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_cand_id = "".join(c for c in candidate_id if c.isalnum() or c in ("_", "-"))
+
+    job_record = get_job(clean_job_id)
+    if not job_record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "JOB_NOT_FOUND",
+                "message": f"Job with ID '{job_id}' does not exist.",
+                "action": "Verify job ID and retry.",
+            },
+        )
+
+    job_dir = get_job_dir(clean_job_id)
+    candidates_file = job_dir / "candidates.json"
+    if not candidates_file.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "CANDIDATES_NOT_FOUND",
+                "message": "Candidate clips file could not be found on disk.",
+                "action": "Ensure candidate selection has run.",
+            },
+        )
+
+    try:
+        from app.storage import atomic_write_json, get_job_candidates_lock
+        with get_job_candidates_lock(clean_job_id):
+            with open(candidates_file, "r", encoding="utf-8") as f:
+                cdata = json.load(f)
+
+            cand_list = cdata.get("candidates", []) if isinstance(cdata, dict) else cdata
+            target_candidate = None
+            for c in cand_list:
+                if c.get("candidate_id") == clean_cand_id:
+                    target_candidate = c
+                    break
+
+            if not target_candidate:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": "CANDIDATE_NOT_FOUND",
+                        "message": f"Candidate '{candidate_id}' not found in job.",
+                        "action": "Verify candidate ID.",
+                    },
+                )
+
+            if req.title is not None:
+                target_candidate["custom_title"] = req.title.strip() if req.title.strip() else None
+            if req.description is not None:
+                target_candidate["custom_description"] = req.description.strip() if req.description.strip() else None
+            if req.hashtags is not None:
+                clean_tags = [t.strip() for t in req.hashtags if t.strip()]
+                target_candidate["custom_hashtags"] = clean_tags if clean_tags else None
+            if req.target_platform is not None:
+                target_candidate["custom_target_platform"] = req.target_platform.strip() if req.target_platform.strip() else None
+            if req.aspect_ratio is not None and req.aspect_ratio in settings.ALLOWED_ASPECT_RATIOS:
+                target_candidate["aspect_ratio"] = req.aspect_ratio
+
+            # Atomically write updated candidates.json with unique temp file
+            atomic_write_json(candidates_file, cdata, indent=2)
+
+        # Also update clip.json if it exists
+        clip_meta_candidates = [
+            job_dir / "clips" / clean_cand_id / "clip.json",
+            job_dir / clean_cand_id / "clip.json",
+        ]
+        for clip_meta_file in clip_meta_candidates:
+            if clip_meta_file.exists():
+                try:
+                    with open(clip_meta_file, "r", encoding="utf-8") as f:
+                        clip_meta = json.load(f)
+                    clip_meta["custom_title"] = target_candidate.get("custom_title")
+                    clip_meta["custom_description"] = target_candidate.get("custom_description")
+                    clip_meta["custom_hashtags"] = target_candidate.get("custom_hashtags")
+                    clip_meta["custom_target_platform"] = target_candidate.get("custom_target_platform")
+                    if req.aspect_ratio:
+                        clip_meta["aspect_ratio"] = req.aspect_ratio
+                    atomic_write_json(clip_meta_file, clip_meta, indent=2)
+                except Exception as meta_exc:
+                    logger.warning(f"Could not update clip.json metadata: {meta_exc}")
+
+        target_candidate.setdefault("target_duration", int(target_candidate.get("duration_seconds", 30)))
+        if "score_reasons" not in target_candidate:
+            raw_r = target_candidate.get("reasons", [])
+            target_candidate["score_reasons"] = [
+                r.get("detail", str(r)) if isinstance(r, dict) else str(r) for r in raw_r
+            ] or ["Highlight"]
+        if "aspect_ratio" not in target_candidate:
+            target_candidate["aspect_ratio"] = "9:16"
+
+        return CandidateClip(**target_candidate)
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "METADATA_UPDATE_FAILED",
+                "message": f"Failed updating clip metadata: {exc}",
+                "action": "Try again or check filesystem permissions.",
+            },
+        )
+
+
+@app.post(
+    "/api/jobs/{job_id}/candidates/reselect",
+    response_model=CandidatesResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def reselect_candidates_endpoint(job_id: str, req: ReselectCandidatesRequest):
+    """Re-run candidate highlight selection with updated target count or instructions without repeating transcription."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    job_record = get_job(clean_job_id)
+    if not job_record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "JOB_NOT_FOUND",
+                "message": f"Job with ID '{job_id}' does not exist.",
+                "action": "Verify job ID and retry.",
+            },
+        )
+
+    job_dir = get_job_dir(clean_job_id)
+    transcript_file = job_dir / "transcript.json"
+    if not transcript_file.exists():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "TRANSCRIPT_NOT_READY",
+                "message": "Transcript is not available for this job.",
+                "action": "Wait for transcription to finish.",
+            },
+        )
+
+    def _parse_valid_duration(raw_val: object) -> Optional[float]:
+        if raw_val is None:
+            return None
+        try:
+            val = float(raw_val)  # type: ignore[arg-type]
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except (ValueError, TypeError):
+            pass
+        return None
+
+    # Retrieve duration in strict order of precedence:
+    # 1. job_record["source_duration"], if present and valid
+    # 2. job_record["metadata"]["duration_seconds"], if present and valid
+    # 3. existing metadata-file fallback, if still applicable
+    source_duration = _parse_valid_duration(job_record.get("source_duration"))
+
+    if source_duration is None:
+        meta_dict = job_record.get("metadata")
+        if isinstance(meta_dict, dict):
+            source_duration = _parse_valid_duration(meta_dict.get("duration_seconds"))
+
+    if source_duration is None:
+        meta_file = job_dir / "metadata.json"
+        if meta_file.exists():
+            try:
+                with open(meta_file, "r", encoding="utf-8") as f:
+                    mdata = json.load(f)
+                    source_duration = _parse_valid_duration(mdata.get("duration")) or _parse_valid_duration(mdata.get("duration_seconds"))
+            except Exception:
+                pass
+
+    if source_duration is None or not math.isfinite(source_duration) or source_duration <= 0.0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_SOURCE_DURATION",
+                "message": "Source video duration is missing, zero, or invalid for candidate re-selection.",
+                "action": "Ensure media probing succeeded and source video metadata is available.",
+            },
+        )
+
+    durations = req.durations or job_record.get("durations") or [30]
+    instructions = req.instructions if req.instructions is not None else job_record.get("instructions")
+    target_clip_count = req.target_clip_count or job_record.get("target_clip_count") or 3
+    aspect_ratio = job_record.get("aspect_ratio") or "9:16"
+
+    try:
+        cand_result = select_and_persist_candidates(
+            job_id=clean_job_id,
+            job_dir=job_dir,
+            source_duration=source_duration,
+            durations=durations,
+            aspect_ratio=aspect_ratio,
+            instructions=instructions,
+            target_clip_count=target_clip_count,
+        )
+        candidates_data = cand_result.get("candidates", {})
+        return CandidatesResponse(**candidates_data)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "RESELECT_FAILED",
+                "message": f"Failed re-selecting candidate clips: {exc}",
+                "action": "Verify transcript and settings.",
+            },
+        )
+
+
+
 def stream_file_range(file_path: Path, range_header: Optional[str] = None) -> StreamingResponse:
     """Stream video file with support for HTTP 206 Partial Content byte ranges."""
     total_size = file_path.stat().st_size
+    suffix_mime_map = {
+        ".mp4": "video/mp4",
+        ".m4v": "video/mp4",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+        ".mkv": "video/x-matroska",
+        ".avi": "video/x-msvideo",
+    }
+    content_type = suffix_mime_map.get(file_path.suffix.lower(), "video/mp4")
+
     if not range_header:
         def full_generator():
             try:
@@ -962,11 +1503,12 @@ def stream_file_range(file_path: Path, range_header: Optional[str] = None) -> St
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Length": str(total_size),
-            "Content-Type": "video/mp4",
+            "Content-Type": content_type,
         }
         return StreamingResponse(full_generator(), status_code=status.HTTP_200_OK, headers=headers)
 
-    match = re.match(r"^bytes=(\d+)-(\d+)?$", range_header.strip())
+    cleaned_range = range_header.strip()
+    match = re.match(r"^bytes=(?:(\d+)-(\d+)?|-(\d+))$", cleaned_range)
     if not match:
         raise HTTPException(
             status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
@@ -974,8 +1516,20 @@ def stream_file_range(file_path: Path, range_header: Optional[str] = None) -> St
             detail={"code": "INVALID_RANGE", "message": "Malformed Range header."},
         )
 
-    start = int(match.group(1))
-    end = int(match.group(2)) if match.group(2) else total_size - 1
+    if match.group(3) is not None:
+        # Suffix byte range: bytes=-N
+        suffix_len = int(match.group(3))
+        if suffix_len <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+                headers={"Content-Range": f"bytes */{total_size}", "Accept-Ranges": "bytes"},
+                detail={"code": "INVALID_RANGE", "message": "Invalid suffix range length."},
+            )
+        start = max(0, total_size - suffix_len)
+        end = total_size - 1
+    else:
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) is not None else total_size - 1
 
     if start >= total_size or end >= total_size or start > end:
         raise HTTPException(
@@ -1005,7 +1559,7 @@ def stream_file_range(file_path: Path, range_header: Optional[str] = None) -> St
         "Accept-Ranges": "bytes",
         "Content-Range": f"bytes {start}-{end}/{total_size}",
         "Content-Length": str(chunk_length),
-        "Content-Type": "video/mp4",
+        "Content-Type": content_type,
     }
     return StreamingResponse(range_generator(), status_code=status.HTTP_206_PARTIAL_CONTENT, headers=headers)
 
@@ -1086,14 +1640,27 @@ def list_job_clips_endpoint(job_id: str):
         )
 
     clips: list[RenderedClipItem] = []
+    job_record = get_job(clean_job_id)
     for c in cand_data.get("candidates", []):
         cid = c.get("candidate_id")
         clip_dir = get_job_dir(clean_job_id) / "clips" / cid
-        clip_mp4 = clip_dir / "clip.mp4"
+        clip_mp4 = resolve_candidate_clip_path(clip_dir)
         is_rendered = clip_mp4.exists() and clip_mp4.stat().st_size > 0
         thumb_file = clip_dir / "thumbnail.jpg"
         has_thumb = thumb_file.exists() and thumb_file.stat().st_size > 0
         thumb_url = f"/api/jobs/{clean_job_id}/clips/{cid}/thumbnail" if (has_thumb or is_rendered) else None
+
+        meta_file = clip_dir / "clip.json"
+        clip_meta = {}
+        if meta_file.exists():
+            try:
+                with open(meta_file, "r", encoding="utf-8") as mf:
+                    clip_meta = json.load(mf)
+            except Exception:
+                pass
+
+        framing_info = clip_meta.get("framing")
+        smart_framing_val = clip_meta.get("smart_framing", bool(job_record.get("smart_framing", True))) if job_record else True
 
         clips.append(
             RenderedClipItem(
@@ -1109,6 +1676,10 @@ def list_job_clips_endpoint(job_id: str):
                 download_url=f"/api/jobs/{clean_job_id}/clips/{cid}/download",
                 thumbnail_url=thumb_url,
                 is_rendered=is_rendered,
+                smart_framing=smart_framing_val,
+                speech_boundary_quality=c.get("speech_boundary_quality", "safe"),
+                speech_boundary_warning=c.get("speech_boundary_warning"),
+                framing_info=framing_info,
             )
         )
 
@@ -1132,6 +1703,7 @@ def stream_clip_endpoint(
     request: Request,
     aspect_ratio: Optional[str] = None,
     caption_style: Optional[str] = None,
+    smart_framing: Optional[bool] = None,
 ):
     """
     Stream a rendered candidate clip with byte-range seeking support.
@@ -1146,6 +1718,7 @@ def stream_clip_endpoint(
             candidate_id=clean_clip_id,
             aspect_ratio=aspect_ratio,
             caption_style=caption_style,
+            smart_framing=smart_framing,
         )
     except RenderError as err:
         raise map_render_error_to_http(err)
@@ -1188,6 +1761,7 @@ def download_clip_endpoint(
     clip_id: str,
     aspect_ratio: Optional[str] = None,
     caption_style: Optional[str] = None,
+    smart_framing: Optional[bool] = None,
 ):
     """
     Download completed rendered MP4 clip file with safe Content-Disposition.
@@ -1202,6 +1776,7 @@ def download_clip_endpoint(
             candidate_id=clean_clip_id,
             aspect_ratio=aspect_ratio,
             caption_style=caption_style,
+            smart_framing=smart_framing,
         )
     except RenderError as err:
         raise map_render_error_to_http(err)
@@ -1243,6 +1818,212 @@ def download_clip_endpoint(
     return StreamingResponse(download_generator(), status_code=status.HTTP_200_OK, headers=headers)
 
 
+@app.get(
+    "/api/jobs/{job_id}/export-package",
+    responses={
+        200: {"description": "ZIP archive containing rendered clips, subtitles, thumbnails, transcript, and manifest"},
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
+)
+def download_export_package_endpoint(
+    job_id: str,
+    clip_ids: Optional[str] = None,
+    include_transcript: bool = True,
+    include_subtitles: bool = True,
+    include_thumbnails: bool = True,
+):
+    """
+    Download a structured ZIP export package containing all rendered clips,
+    SRT and VTT subtitles, thumbnails, transcript JSON, and a manifest.json.
+    """
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    selected_clips: Optional[List[str]] = None
+    if clip_ids:
+        selected_clips = [c.strip() for c in clip_ids.split(",") if c.strip()]
+
+    try:
+        temp_zip, manifest = create_export_package(
+            job_id=clean_job_id,
+            clip_ids=selected_clips,
+            include_transcript=include_transcript,
+            include_subtitles=include_subtitles,
+            include_thumbnails=include_thumbnails,
+        )
+    except ExportPackageError as err:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND if err.code in ("JOB_NOT_FOUND", "JOB_DIR_NOT_FOUND") else status.HTTP_400_BAD_REQUEST,
+            detail={"code": err.code, "message": err.message, "action": err.action},
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "EXPORT_FAILED", "message": f"Export packaging failed: {exc}"},
+        )
+
+    if not temp_zip.exists():
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "ARCHIVE_NOT_FOUND", "message": "Failed to create export package archive."},
+        )
+
+    total_size = temp_zip.stat().st_size
+    safe_filename = f"{clean_job_id}_export_package.zip"
+
+    def iter_zip():
+        try:
+            with open(temp_zip, "rb") as f:
+                while chunk := f.read(settings.CHUNK_SIZE_BYTES):
+                    yield chunk
+        finally:
+            if temp_zip.exists():
+                try:
+                    temp_zip.unlink()
+                except OSError:
+                    pass
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{safe_filename}"',
+        "Content-Type": "application/zip",
+        "Content-Length": str(total_size),
+    }
+    return StreamingResponse(iter_zip(), status_code=status.HTTP_200_OK, headers=headers)
+
+
+@app.get(
+    "/api/jobs/{job_id}/export-manifest",
+    responses={
+        200: {"description": "JSON manifest for the export package without downloading archive"},
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def get_export_manifest_endpoint(
+    job_id: str,
+    clip_ids: Optional[str] = None,
+):
+    """
+    Inspect the metadata manifest for a job export package.
+    """
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    selected_clips: Optional[List[str]] = None
+    if clip_ids:
+        selected_clips = [c.strip() for c in clip_ids.split(",") if c.strip()]
+
+    try:
+        manifest = generate_export_manifest(
+            job_id=clean_job_id,
+            clip_ids=selected_clips,
+            include_transcript=True,
+            include_subtitles=True,
+            include_thumbnails=True,
+        )
+        return manifest
+    except ExportPackageError as err:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND if err.code in ("JOB_NOT_FOUND", "JOB_DIR_NOT_FOUND") else status.HTTP_400_BAD_REQUEST,
+            detail={"code": err.code, "message": err.message, "action": err.action},
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "MANIFEST_FAILED", "message": f"Could not build export manifest: {exc}"},
+        )
+
+
+@app.get(
+    "/api/jobs/{job_id}/clips/{clip_id}/framing",
+    responses={
+        200: {"description": "Smart reframing details and crop coordinates"},
+        404: {"model": ErrorResponse},
+    },
+)
+def get_clip_framing_endpoint(job_id: str, clip_id: str):
+    """Return framing metadata and crop coordinates for a clip."""
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+    clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
+    framing_file = clip_dir / "framing.json"
+    if framing_file.exists():
+        try:
+            with open(framing_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "job_id": clean_job_id,
+        "clip_id": clean_clip_id,
+        "mode": "standard_center",
+        "has_subject": False,
+        "crop_x": 0,
+        "crop_y": 0,
+    }
+
+
+@app.post(
+    "/api/jobs/{job_id}/clips/{clip_id}/render",
+    response_model=RenderClipResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
+)
+def render_clip_endpoint(
+    job_id: str,
+    clip_id: str,
+    request_data: Optional[RenderClipRequest] = None,
+):
+    """
+    On-demand or forced re-rendering of a candidate clip with latest transcript and subtitle presets.
+    """
+    clean_job_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in clip_id if c.isalnum() or c in ("_", "-"))
+
+    req = request_data or RenderClipRequest()
+
+    try:
+        render_res = render_candidate_clip(
+            job_id=clean_job_id,
+            candidate_id=clean_clip_id,
+            aspect_ratio=req.aspect_ratio,
+            caption_style=req.caption_style,
+            force=req.force,
+            caption_options=req.options,
+            smart_framing=req.smart_framing,
+            start_seconds=req.start_seconds,
+            end_seconds=req.end_seconds,
+        )
+    except RenderError as err:
+        raise map_render_error_to_http(err)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "RENDER_FAILED",
+                "message": f"Unexpected rendering error: {exc}",
+                "action": "Retry rendering or verify source media.",
+            },
+        )
+
+    preview_url = f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/stream"
+    download_url = f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/download"
+    thumbnail_url = f"/api/jobs/{clean_job_id}/clips/{clean_clip_id}/thumbnail"
+
+    return RenderClipResponse(
+        status="rendered",
+        job_id=clean_job_id,
+        clip_id=clean_clip_id,
+        preview_url=preview_url,
+        download_url=download_url,
+        thumbnail_url=thumbnail_url,
+        cached=bool(render_res.get("cached", False)),
+        metadata=render_res.get("metadata", {}),
+        message="Clip re-rendered successfully with updated captions." if req.force else "Clip ready.",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Phase 21: Thumbnail, Cancellation, Hardware, Project & Storage Endpoints
 # ---------------------------------------------------------------------------
@@ -1263,7 +2044,7 @@ def get_clip_thumbnail_endpoint(job_id: str, clip_id: str):
     thumb_path = clip_dir / "thumbnail.jpg"
 
     if not thumb_path.exists() or thumb_path.stat().st_size == 0:
-        clip_mp4 = clip_dir / "clip.mp4"
+        clip_mp4 = resolve_candidate_clip_path(clip_dir)
         if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
             extract_clip_thumbnail(clip_mp4, thumb_path, job_id=clean_job_id)
         else:
@@ -1365,7 +2146,7 @@ def custom_clip_thumbnail_endpoint(job_id: str, clip_id: str, req: CustomThumbna
     clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
     clip_dir.mkdir(parents=True, exist_ok=True)
     thumb_path = clip_dir / "thumbnail.jpg"
-    clip_mp4 = clip_dir / "clip.mp4"
+    clip_mp4 = resolve_candidate_clip_path(clip_dir)
 
     extracted = False
     if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
@@ -1555,7 +2336,7 @@ def reset_clip_thumbnail_endpoint(job_id: str, clip_id: str):
     if auto_thumb.exists() and auto_thumb.stat().st_size > 0:
         shutil.copy2(auto_thumb, thumb_path)
     else:
-        clip_mp4 = clip_dir / "clip.mp4"
+        clip_mp4 = resolve_candidate_clip_path(clip_dir)
         if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
             extract_clip_thumbnail(clip_mp4, thumb_path, job_id=clean_job_id)
         else:
@@ -1631,7 +2412,7 @@ def regenerate_clip_thumbnail_endpoint(job_id: str, clip_id: str):
     clip_dir = get_job_dir(clean_job_id) / "clips" / clean_clip_id
     clip_dir.mkdir(parents=True, exist_ok=True)
     thumb_path = clip_dir / "thumbnail.jpg"
-    clip_mp4 = clip_dir / "clip.mp4"
+    clip_mp4 = resolve_candidate_clip_path(clip_dir)
 
     extracted = False
     if clip_mp4.exists() and clip_mp4.stat().st_size > 0:
@@ -1772,12 +2553,22 @@ def cancel_job_endpoint(job_id: str):
         )
 
     if current_status in ("completed", "failed"):
+        # Allow cancellation if there is active on-demand render work in progress
+        if cancellation_registry.has_active_work(clean_job_id):
+            cancellation_registry.request_cancellation(clean_job_id)
+            now_iso = get_iso_now()
+            return JobCancelResponse(
+                job_id=clean_job_id,
+                status="cancelled",
+                message="Active render cancelled by user request.",
+                cancelled_at=now_iso,
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "code": "INVALID_JOB_TRANSITION",
-                "message": f"Job '{job_id}' is already in terminal state '{current_status}' and cannot be cancelled.",
-                "action": "Only active or queued jobs can be cancelled.",
+                "message": f"Job '{job_id}' is already in terminal state '{current_status}' and has no active render to cancel.",
+                "action": "Only active jobs or in-progress renders can be cancelled.",
             },
         )
 
@@ -1794,6 +2585,24 @@ def cancel_job_endpoint(job_id: str):
 
 
 @app.get(
+    "/api/system/capabilities",
+    response_model=SystemCapabilitiesResponse,
+)
+def get_system_capabilities_endpoint(refresh: bool = False):
+    """Retrieve full system capability audit (GPU, NVENC, Transcription, FFmpeg, Storage)."""
+    return audit_system_capabilities(force_refresh=refresh)
+
+
+@app.post(
+    "/api/system/capabilities/refresh",
+    response_model=SystemCapabilitiesResponse,
+)
+def refresh_system_capabilities_endpoint():
+    """Explicitly trigger a refresh of system capability diagnostics."""
+    return audit_system_capabilities(force_refresh=True)
+
+
+@app.get(
     "/api/system/hardware",
     response_model=HardwareInfoResponse,
 )
@@ -1801,6 +2610,70 @@ def get_hardware_endpoint():
     """Retrieve runtime GPU/CPU inference capability and recommended mode."""
     info = get_hardware_info_dict()
     return HardwareInfoResponse(**info)
+
+
+@app.get(
+    "/api/system/cuda/status",
+    response_model=CUDADependencyStatusResponse,
+)
+def get_cuda_status_endpoint():
+    """
+    Read-only audit of CUDA dependencies, manifest, and component health.
+    Never initiates downloads or disk mutations.
+    """
+    dep_status = check_cuda_dependencies(verify_load=False)
+    return CUDADependencyStatusResponse(**dep_status.to_dict())
+
+
+@app.post(
+    "/api/system/cuda/install",
+    response_model=CUDAInstallTriggerResponse,
+)
+def trigger_cuda_install_endpoint(force: bool = False):
+    """
+    Explicitly trigger installation of missing CUDA runtime dependencies.
+    If an installation is already running, returns its current status without duplicating.
+    """
+    res = cuda_installer.start_installation(force=force)
+    return CUDAInstallTriggerResponse(**res)
+
+
+@app.get(
+    "/api/system/cuda/install-status",
+    response_model=CUDAInstallStatusResponse,
+)
+def get_cuda_install_status_endpoint():
+    """
+    Poll the current or last completed CUDA dependency installation progress.
+    """
+    res = cuda_installer.get_status()
+    return CUDAInstallStatusResponse(**res)
+
+
+@app.post(
+    "/api/system/cuda/cancel",
+    response_model=CUDACancelResponse,
+)
+def cancel_cuda_install_endpoint():
+    """
+    Cancel an active CUDA dependency download/installation and safely clean temporary files.
+    """
+    res = cuda_installer.cancel_installation()
+    return CUDACancelResponse(**res)
+
+
+@app.post(
+    "/api/system/cuda/verify",
+    response_model=CUDAVerifyResponse,
+)
+def verify_cuda_endpoint():
+    """
+    Explicitly trigger verification of CUDA CTranslate2 execution and Whisper transcription.
+    Serializes attempts, verifies genuine GPU allocation and real audio transcription,
+    and only marks inference_ready=True when genuine GPU inference succeeds.
+    """
+    res = verify_cuda_inference()
+    return CUDAVerifyResponse(**res)
 
 
 @app.post(
@@ -2087,6 +2960,859 @@ async def open_folder_endpoint(req: OpenFolderRequest):
         message=f"Folder opened in Windows File Explorer: {resolved}",
     )
 
+
+@app.get(
+    "/api/storage/stats",
+    response_model=StorageStatsResponse,
+)
+def get_storage_stats_endpoint() -> StorageStatsResponse:
+    """Retrieve storage utilization stats and disk volume capacity."""
+    return StorageStatsResponse(**get_storage_stats())
+
+
+@app.post(
+    "/api/storage/cleanup",
+    response_model=StorageCleanupResponse,
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+)
+def cleanup_storage_endpoint(req: Optional[StorageCleanupRequest] = None):
+    """
+    Safely clean temporary files and obsolete job workspaces.
+    Preserves active jobs, saved projects, and user media.
+    """
+    options = req or StorageCleanupRequest()
+    result = clean_storage_artifacts(
+        clean_temp=options.clean_temp,
+        clean_failed_jobs=options.clean_failed_jobs,
+        job_id=options.job_id,
+        dry_run=options.dry_run,
+    )
+    if not result.get("success", True) and "error" in result:
+        err = result["error"]
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=err,
+        )
+    return StorageCleanupResponse(**result)
+
+
+# ---------------------------------------------------------------------------
+# Phase 11 Built-in Video Editor Endpoints
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/api/editor/projects",
+    response_model=EditorProjectModel,
+    status_code=status.HTTP_201_CREATED,
+    responses={400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+)
+def create_editor_project_endpoint(req: EditorProjectCreateRequest):
+    """Create a new non-destructive video editor project."""
+    try:
+        proj = create_editor_project(
+            name=req.name,
+            aspect_ratio=req.aspect_ratio or "9:16",
+            width=req.width,
+            height=req.height,
+            fps=req.fps or 30.0,
+            parent_job_id=req.parent_job_id,
+        )
+        return EditorProjectModel(**proj)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "PROJECT_CREATION_FAILED", "message": f"Could not create editor project: {exc}"},
+        )
+
+
+@app.get(
+    "/api/editor/projects",
+    response_model=EditorProjectListResponse,
+    responses={500: {"model": ErrorResponse}},
+)
+def list_editor_projects_endpoint():
+    """List all saved video editor projects."""
+    try:
+        projects = list_editor_projects()
+        valid_models = []
+        for p in projects:
+            try:
+                valid_models.append(EditorProjectModel(**p))
+            except Exception as ve:
+                logger.warning(f"Skipping malformed editor project {p.get('project_id')}: {ve}")
+        return EditorProjectListResponse(
+            projects=valid_models,
+            count=len(valid_models),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "PROJECT_LIST_FAILED", "message": f"Failed listing editor projects: {exc}"},
+        )
+
+
+@app.get(
+    "/api/editor/projects/{project_id}",
+    response_model=EditorProjectModel,
+    responses={404: {"model": ErrorResponse}},
+)
+def get_editor_project_endpoint(project_id: str):
+    """Retrieve an editor project by ID with runtime media availability flags."""
+    clean_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    proj = get_editor_project(clean_id)
+    if not proj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_id}' not found."},
+        )
+    return EditorProjectModel(**proj)
+
+
+@app.put(
+    "/api/editor/projects/{project_id}",
+    response_model=EditorProjectModel,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+)
+def update_editor_project_endpoint(project_id: str, req: EditorProjectUpdateRequest):
+    """
+    Save and persist editor project timeline, media pool, tracks, and metadata.
+    Enforces optimistic concurrency versioning to prevent lost updates.
+    """
+    clean_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    updates = req.model_dump(exclude_unset=True)
+    expected_version = req.version
+
+    try:
+        updated = update_editor_project(clean_id, updates, expected_version=expected_version)
+    except ValueError as ve:
+        if "CONCURRENCY_CONFLICT" in str(ve):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "CONCURRENCY_CONFLICT",
+                    "message": str(ve),
+                    "action": "Reload the latest project state before saving your changes.",
+                },
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_PROJECT_UPDATE", "message": str(ve)},
+        )
+
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_id}' not found."},
+        )
+    return EditorProjectModel(**updated)
+
+
+@app.delete(
+    "/api/editor/projects/{project_id}",
+    responses={404: {"model": ErrorResponse}},
+)
+def delete_editor_project_endpoint(project_id: str):
+    """Safely delete editor project record without removing original shared media."""
+    clean_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    deleted = delete_editor_project(clean_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_id}' not found."},
+        )
+    return {"success": True, "message": f"Editor project '{clean_id}' deleted."}
+
+
+@app.post(
+    "/api/editor/media/upload",
+    response_model=EditorMediaUploadResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        507: {"model": ErrorResponse},
+    },
+)
+async def upload_editor_media_endpoint(
+    request: Request,
+    file: UploadFile = File(...),
+    project_id: Optional[str] = Form(None),
+):
+    """
+    Stream and inspect an uploaded local video for the video editor media bin.
+    Uses bounded chunk streaming and validates container streams with FFprobe.
+    """
+    settings.EDITOR_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    if not project_id and "project_id" in request.query_params:
+        project_id = request.query_params["project_id"]
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-")) if project_id else None
+
+    # Check project exists if specified
+    if clean_proj_id:
+        proj = get_editor_project(clean_proj_id)
+        if not proj:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_proj_id}' not found."},
+            )
+
+    safe_name = sanitize_filename(file.filename or "media.mp4")
+    source_id = f"src_{uuid.uuid4().hex[:12]}"
+    temp_dest = settings.EDITOR_MEDIA_DIR / f"{source_id}_{safe_name}.tmp"
+    final_dest = settings.EDITOR_MEDIA_DIR / f"{source_id}_{safe_name}"
+
+    transferred = 0
+    try:
+        check_runtime_free_space(settings.EDITOR_MEDIA_DIR)
+        with open(temp_dest, "wb") as f_out:
+            while chunk := await file.read(settings.CHUNK_SIZE_BYTES):
+                f_out.write(chunk)
+                transferred += len(chunk)
+                if settings.MAX_UPLOAD_BYTES is not None and transferred > settings.MAX_UPLOAD_BYTES:
+                    max_mb = settings.MAX_UPLOAD_MB or (settings.MAX_UPLOAD_BYTES // (1024 * 1024))
+                    raise IngestionError(
+                        code="FILE_TOO_LARGE",
+                        message=f"Uploaded file exceeds maximum limit of {max_mb} MB.",
+                        action="Ensure your file is smaller than the upload limit.",
+                    )
+                if transferred % (32 * 1024 * 1024) < len(chunk):
+                    check_runtime_free_space(settings.EDITOR_MEDIA_DIR)
+            f_out.flush()
+            os.fsync(f_out.fileno())
+
+        if transferred == 0:
+            raise IngestionError(
+                code="EMPTY_FILE",
+                message="Uploaded file is empty (0 bytes).",
+                action="Select a valid video file.",
+            )
+
+        os.replace(temp_dest, final_dest)
+    except IngestionError as err:
+        if temp_dest.exists():
+            try:
+                temp_dest.unlink()
+            except OSError:
+                pass
+        status_code = status.HTTP_507_INSUFFICIENT_STORAGE if err.code == "INSUFFICIENT_DISK_SPACE" else (
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE if err.code == "FILE_TOO_LARGE" else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": err.code, "message": err.message, "action": err.action},
+        )
+    except Exception as exc:
+        if temp_dest.exists():
+            try:
+                temp_dest.unlink()
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "UPLOAD_FAILED", "message": f"Failed uploading media: {exc}"},
+        )
+
+    # Validate media with FFprobe
+    try:
+        asset = probe_and_register_media_asset(
+            file_path=final_dest,
+            display_name=safe_name,
+            is_ai_generated=False,
+            source_id=source_id,
+        )
+    except Exception as exc:
+        if final_dest.exists():
+            try:
+                final_dest.unlink()
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_MEDIA", "message": f"Uploaded file is not a supported video: {exc}"},
+        )
+
+    # Register into project if requested
+    updated_proj = None
+    if clean_proj_id:
+        proj = get_editor_project(clean_proj_id)
+        if proj:
+            media_pool = proj.get("media_pool") or []
+            media_pool.append(asset)
+            updated_proj = update_editor_project(clean_proj_id, {"media_pool": media_pool})
+
+    return EditorMediaUploadResponse(
+        media_asset=EditorMediaAsset(**asset),
+        message="Media uploaded and registered successfully.",
+        project=EditorProjectModel(**updated_proj) if updated_proj else None,
+    )
+
+
+@app.post(
+    "/api/editor/media/import-clip",
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+def import_ai_clip_endpoint(req: EditorImportClipRequest):
+    """
+    Import an existing AI-generated candidate clip into the editor without duplicating files.
+    Points directly to the rendered MP4 file on disk.
+    """
+    clean_job_id = "".join(c for c in req.job_id if c.isalnum() or c in ("_", "-"))
+    clean_clip_id = "".join(c for c in req.clip_id if c.isalnum() or c in ("_", "-"))
+
+    try:
+        asset = register_ai_clip_media_asset(clean_job_id, clean_clip_id)
+    except EditorError as ee:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND if ee.code in ("JOB_NOT_FOUND", "CLIP_FILE_MISSING") else status.HTTP_400_BAD_REQUEST,
+            detail={"code": ee.code, "message": ee.message, "action": ee.action},
+        )
+
+    target_project_id = req.project_id
+    if target_project_id:
+        clean_proj_id = "".join(c for c in target_project_id if c.isalnum() or c in ("_", "-"))
+        proj = get_editor_project(clean_proj_id)
+        if not proj:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "PROJECT_NOT_FOUND", "message": f"Target editor project {clean_proj_id} not found."},
+            )
+    else:
+        proj = create_editor_project(
+            name=f"Edit - Clip {clean_clip_id}",
+            parent_job_id=clean_job_id,
+        )
+        clean_proj_id = proj["project_id"]
+
+    media_pool = proj.get("media_pool") or []
+    existing = next(
+        (m for m in media_pool if m.get("source_id") == asset["source_id"] or (m.get("origin_job_id") == clean_job_id and m.get("origin_clip_id") == clean_clip_id)),
+        None,
+    )
+    if not existing:
+        media_pool.append(asset)
+    else:
+        asset = existing
+
+    created_clip = None
+    clips = proj.get("clips") or []
+    if req.add_to_timeline:
+        track_id = req.track_id or (proj["tracks"][0]["track_id"] if proj.get("tracks") else "track_v1")
+        track_clips = [c for c in clips if c.get("track_id") == track_id]
+        t_start = max([c["timeline_start"] + c["duration"] for c in track_clips], default=0.0)
+        clip_inst = {
+            "clip_id": f"clip_{uuid.uuid4().hex[:12]}",
+            "source_id": asset["source_id"],
+            "track_id": track_id,
+            "name": asset["name"],
+            "timeline_start": round(t_start, 4),
+            "duration": round(asset["duration_seconds"], 4),
+            "source_start": 0.0,
+            "source_end": round(asset["duration_seconds"], 4),
+            "transform": {
+                "scale": 1.0,
+                "position_x": 0.0,
+                "position_y": 0.0,
+                "rotation": 0.0,
+                "opacity": 1.0,
+                "crop": {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0},
+            },
+        }
+        clips.append(clip_inst)
+        created_clip = clip_inst
+
+    updated = update_editor_project(clean_proj_id, {"media_pool": media_pool, "clips": clips})
+    return {
+        "project": EditorProjectModel(**updated),
+        "media_asset": EditorMediaAsset(**asset),
+        "clip": EditorClip(**created_clip) if created_clip else None,
+    }
+
+
+@app.get("/api/editor/media/{source_id}/stream")
+def stream_editor_media_endpoint(source_id: str, request: Request):
+    """
+    Stream editor media asset with HTTP 206 Partial Content byte range seeking.
+    Validates filesystem bounds and ensures file path belongs to registered storage.
+    """
+    clean_src = "".join(c for c in source_id if c.isalnum() or c in ("_", "-"))
+
+    file_path: Optional[Path] = None
+    all_projects = list_editor_projects()
+    for proj in all_projects:
+        for m in proj.get("media_pool", []):
+            if m.get("source_id") == clean_src:
+                f = Path(m["file_path"])
+                if f.exists():
+                    file_path = f
+                    break
+        if file_path:
+            break
+
+    if not file_path:
+        for f in settings.EDITOR_MEDIA_DIR.glob(f"*{clean_src}*"):
+            if f.is_file():
+                file_path = f
+                break
+
+    if not file_path or not file_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "MEDIA_NOT_FOUND", "message": f"Editor media source '{clean_src}' not found or offline on disk."},
+        )
+
+    validated_path = validate_editor_media_path(file_path)
+    return stream_file_range(validated_path, request.headers.get("range"))
+
+
+@app.get("/api/editor/campaign-presets")
+def get_campaign_presets_endpoint():
+    """Return campaign-specific styling presets for short-form video formats."""
+    return get_campaign_presets()
+
+
+@app.post(
+    "/api/editor/projects/{project_id}/captions/import-srt",
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def import_srt_captions_endpoint(project_id: str, req: EditorSRTImportRequest):
+    """
+    Import and parse standard SRT subtitles into timed EditorTextElement instances on the timeline.
+    Validates timestamps, skips malformed entries, and prevents XSS/script injection.
+    """
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    project = get_editor_project(clean_proj_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_proj_id}' not found."},
+        )
+
+    target_track = req.track_id or "track_txt_1"
+    # Ensure text track exists in project tracks
+    tracks = project.get("tracks", [])
+    if not any(t.get("track_id") == target_track for t in tracks):
+        tracks.append({
+            "track_id": target_track,
+            "name": "Captions & Text",
+            "track_type": "text",
+            "z_order": 2,
+            "muted": False,
+            "locked": False,
+        })
+
+    new_elements = parse_srt_to_text_elements(
+        srt_content=req.srt_content,
+        track_id=target_track,
+        offset_seconds=req.offset_seconds,
+        style_preset=req.style_preset or "social_bold",
+    )
+
+    if not new_elements:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_SRT_CONTENT",
+                "message": "No valid subtitle intervals found in the supplied SRT content.",
+                "action": "Ensure SRT has valid timestamps in format 00:00:00,000 --> 00:00:00,000.",
+            },
+        )
+
+    existing_elements = project.get("text_elements", [])
+    combined_elements = existing_elements + new_elements
+
+    updated = update_editor_project(
+        clean_proj_id,
+        {"tracks": tracks, "text_elements": combined_elements},
+    )
+
+    return {
+        "project": EditorProjectModel(**updated),
+        "imported_count": len(new_elements),
+        "elements": [EditorTextElement(**e) for e in new_elements],
+    }
+
+
+@app.get(
+    "/api/editor/projects/{project_id}/captions/export-srt",
+    responses={
+        404: {"model": ErrorResponse},
+    },
+)
+def export_srt_captions_endpoint(project_id: str):
+    """
+    Export all active project text and caption elements as a standard formatted SRT file.
+    """
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    project = get_editor_project(clean_proj_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_proj_id}' not found."},
+        )
+
+    text_elements = project.get("text_elements", [])
+    srt_content = export_text_elements_to_srt(text_elements)
+
+    from fastapi.responses import Response
+    return Response(
+        content=srt_content,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="captions_{clean_proj_id}.srt"',
+        },
+    )
+
+
+@app.post(
+    "/api/editor/projects/{project_id}/captions/generate-from-transcript",
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def generate_captions_from_transcript_endpoint(project_id: str, req: EditorGenerateCaptionsRequest):
+    """
+    Generate timeline caption text elements directly from existing AI Whisper transcription data.
+    Does not rerun transcription if transcript already exists.
+    """
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    project = get_editor_project(clean_proj_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_proj_id}' not found."},
+        )
+
+    source_job_id = req.job_id or project.get("parent_job_id")
+    if not source_job_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "NO_SOURCE_JOB",
+                "message": "This project was not created from an AI clipping job and no job_id was specified.",
+                "action": "Select a specific AI job or upload an SRT subtitle file instead.",
+            },
+        )
+
+    target_track = req.track_id or "track_txt_1"
+    # Ensure text track exists
+    tracks = project.get("tracks", [])
+    if not any(t.get("track_id") == target_track for t in tracks):
+        tracks.append({
+            "track_id": target_track,
+            "name": "Captions & Text",
+            "track_type": "text",
+            "z_order": 2,
+            "muted": False,
+            "locked": False,
+        })
+
+    try:
+        new_elements = generate_captions_from_job_transcript(
+            job_id=source_job_id,
+            track_id=target_track,
+            style_preset=req.style_preset or "social_bold",
+        )
+    except EditorError as ee:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ee.code, "message": ee.message, "action": ee.action},
+        )
+
+    existing_elements = project.get("text_elements", [])
+    combined_elements = existing_elements + new_elements
+
+    updated = update_editor_project(
+        clean_proj_id,
+        {"tracks": tracks, "text_elements": combined_elements},
+    )
+
+    return {
+        "project": EditorProjectModel(**updated),
+        "generated_count": len(new_elements),
+        "elements": [EditorTextElement(**e) for e in new_elements],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 13 Multitrack Composition and Final Video Rendering Endpoints
+# ---------------------------------------------------------------------------
+
+def _spawn_render_worker(render_id: str, project_id: str, expected_version: int, settings_dict: dict) -> None:
+    def _run():
+        try:
+            execute_multitrack_render(render_id, project_id, expected_version, settings_dict)
+        except Exception as exc:
+            logger.info("Render worker for %s concluded with: %s", render_id, exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+
+
+@app.post(
+    "/api/editor/projects/{project_id}/render",
+    response_model=EditorRenderJobModel,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
+)
+def start_editor_render_endpoint(project_id: str, req: EditorRenderJobCreateRequest):
+    """
+    Queue and start a background multitrack composition render for an editor project.
+    Enforces optimistic concurrency versioning, timeline media validation, and disk space checks.
+    """
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    settings_dict = req.settings.model_dump() if req.settings else {}
+
+    try:
+        project = validate_composition_request(clean_proj_id, req.expected_version, settings_dict)
+    except CompositionError as ce:
+        status_code = status.HTTP_400_BAD_REQUEST
+        if ce.code == "PROJECT_NOT_FOUND":
+            status_code = status.HTTP_404_NOT_FOUND
+        elif ce.code == "VERSION_CONFLICT":
+            status_code = status.HTTP_409_CONFLICT
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": ce.code, "message": ce.message, "action": ce.action},
+        )
+
+    render_id = f"rnd_{uuid.uuid4().hex[:12]}"
+    target_w = int(settings_dict.get("width") or project.get("width", 1080))
+    target_h = int(settings_dict.get("height") or project.get("height", 1920))
+    target_fps = float(settings_dict.get("fps") or project.get("fps", 30.0))
+
+    composition_manifest = {
+        "clip_count": len(project.get("clips", [])),
+        "text_count": len(project.get("text_elements", [])),
+        "track_count": len(project.get("tracks", [])),
+        "project_version": req.expected_version,
+    }
+
+    job_record = create_editor_render_job(
+        render_id=render_id,
+        project_id=clean_proj_id,
+        project_version=req.expected_version,
+        settings_dict=settings_dict,
+        composition_manifest=composition_manifest,
+        width=target_w,
+        height=target_h,
+        fps=target_fps,
+    )
+
+    # Launch background render worker safely
+    _spawn_render_worker(render_id, clean_proj_id, req.expected_version, settings_dict)
+
+    return EditorRenderJobModel(**job_record)
+
+
+@app.get(
+    "/api/editor/projects/{project_id}/render/{render_id}",
+    response_model=EditorRenderJobModel,
+    responses={404: {"model": ErrorResponse}},
+)
+def get_editor_render_status_endpoint(project_id: str, render_id: str):
+    """Retrieve current status, stage, progress, and download URL of a render job."""
+    clean_render_id = "".join(c for c in render_id if c.isalnum() or c in ("_", "-"))
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+
+    job_record = get_editor_render_job(clean_render_id)
+    if not job_record or job_record.get("project_id") != clean_proj_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "RENDER_JOB_NOT_FOUND", "message": f"Render job '{render_id}' not found."},
+        )
+
+    return EditorRenderJobModel(**job_record)
+
+
+@app.get(
+    "/api/editor/projects/{project_id}/renders",
+    response_model=EditorRenderJobListResponse,
+    responses={500: {"model": ErrorResponse}},
+)
+def list_editor_renders_endpoint(project_id: str):
+    """List all render jobs for an editor project."""
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+    renders = list_editor_render_jobs(clean_proj_id)
+    return EditorRenderJobListResponse(
+        renders=[EditorRenderJobModel(**r) for r in renders],
+        count=len(renders),
+    )
+
+
+@app.post(
+    "/api/editor/projects/{project_id}/render/{render_id}/cancel",
+    response_model=EditorRenderCancelResponse,
+    responses={404: {"model": ErrorResponse}},
+)
+def cancel_editor_render_endpoint(project_id: str, render_id: str):
+    """Cancel an active or queued editor composition render job."""
+    clean_render_id = "".join(c for c in render_id if c.isalnum() or c in ("_", "-"))
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+
+    job_record = get_editor_render_job(clean_render_id)
+    if not job_record or job_record.get("project_id") != clean_proj_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "RENDER_JOB_NOT_FOUND", "message": f"Render job '{render_id}' not found."},
+        )
+
+    if job_record["status"] in ("completed", "failed", "cancelled"):
+        return EditorRenderCancelResponse(
+            success=True,
+            render_id=clean_render_id,
+            message=f"Render job is already in '{job_record['status']}' state.",
+        )
+
+    # Signal cancellation
+    cancellation_registry.request_cancellation(clean_render_id)
+    update_editor_render_job(
+        render_id=clean_render_id,
+        status="cancelled",
+        stage="Render cancelled by user",
+        progress=0.0,
+        last_checkpoint="cancelled",
+    )
+
+    return EditorRenderCancelResponse(
+        success=True,
+        render_id=clean_render_id,
+        message="Render cancellation requested.",
+    )
+
+
+@app.post(
+    "/api/editor/projects/{project_id}/render/{render_id}/retry",
+    response_model=EditorRenderJobModel,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+def retry_editor_render_endpoint(project_id: str, render_id: str):
+    """Retry a failed or cancelled render job using current or saved settings."""
+    clean_render_id = "".join(c for c in render_id if c.isalnum() or c in ("_", "-"))
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+
+    job_record = get_editor_render_job(clean_render_id)
+    if not job_record or job_record.get("project_id") != clean_proj_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "RENDER_JOB_NOT_FOUND", "message": f"Render job '{render_id}' not found."},
+        )
+
+    project = get_editor_project(clean_proj_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Editor project '{clean_proj_id}' not found."},
+        )
+
+    try:
+        settings_dict = json.loads(job_record.get("settings_json") or "{}")
+    except Exception:
+        settings_dict = {}
+
+    current_version = int(project.get("version", 1))
+
+    try:
+        validate_composition_request(clean_proj_id, current_version, settings_dict)
+    except CompositionError as ce:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": ce.code, "message": ce.message, "action": ce.action},
+        )
+
+    # Reset render status to queued
+    updated_job = update_editor_render_job(
+        render_id=clean_render_id,
+        status="queued",
+        stage="Queued for retry",
+        progress=0.0,
+        error_code=None,
+        error_message=None,
+        error_action=None,
+        last_checkpoint="retried",
+        attempt_increment=True,
+    )
+
+    # Launch background render worker safely
+    _spawn_render_worker(clean_render_id, clean_proj_id, current_version, settings_dict)
+
+    return EditorRenderJobModel(**updated_job)
+
+
+@app.get(
+    "/api/editor/projects/{project_id}/render/{render_id}/download",
+    response_class=FileResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+def download_editor_render_endpoint(project_id: str, render_id: str):
+    """Securely download finalized MP4 render output with path traversal protections."""
+    clean_render_id = "".join(c for c in render_id if c.isalnum() or c in ("_", "-"))
+    clean_proj_id = "".join(c for c in project_id if c.isalnum() or c in ("_", "-"))
+
+    job_record = get_editor_render_job(clean_render_id)
+    if not job_record or job_record.get("project_id") != clean_proj_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "RENDER_JOB_NOT_FOUND", "message": f"Render job '{render_id}' not found."},
+        )
+
+    if job_record["status"] != "completed" or not job_record.get("output_path"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "RENDER_NOT_COMPLETED",
+                "message": f"Render job '{render_id}' is in status '{job_record['status']}'. Output file is not ready.",
+                "action": "Wait for render to finish or check error details.",
+            },
+        )
+
+    output_path = Path(job_record["output_path"]).resolve()
+
+    # Verify path is inside approved exports directory
+    approved_root = settings.EDITOR_EXPORTS_DIR.resolve()
+    if approved_root not in output_path.parents and output_path != approved_root:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "UNAUTHORIZED_PATH", "message": "Access to file outside export root denied."},
+        )
+
+    if not output_path.exists() or not output_path.is_file() or output_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OUTPUT_FILE_MISSING",
+                "message": f"Final rendered MP4 file was not found on disk at {output_path.name}.",
+                "action": "Retry the render.",
+            },
+        )
+
+    # Get project name for clean download filename
+    proj = get_editor_project(clean_proj_id)
+    proj_name = re.sub(r"[^a-zA-Z0-9_\-]", "_", (proj.get("name") if proj else clean_proj_id))[:50]
+    filename = f"{proj_name}_{clean_render_id}.mp4"
+
+    return FileResponse(
+        path=str(output_path),
+        media_type="video/mp4",
+        filename=filename,
+    )
+
+
+
+
+# Mount static assets if frontend distribution build exists
+frontend_dist_dir = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+if (frontend_dist_dir / "assets").is_dir():
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/assets", StaticFiles(directory=str(frontend_dist_dir / "assets")), name="frontend_assets")
 
 
 if __name__ == "__main__":

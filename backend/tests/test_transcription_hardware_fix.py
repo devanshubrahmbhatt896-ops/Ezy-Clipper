@@ -1,3 +1,9 @@
+import sys
+from pathlib import Path
+_backend_dir = str(Path(__file__).resolve().parent.parent)
+if _backend_dir not in sys.path:
+    sys.path.insert(0, _backend_dir)
+
 import os
 import unittest
 from pathlib import Path
@@ -22,7 +28,10 @@ class TestTranscriptionHardwareFix(unittest.TestCase):
         """Verify check_cuda_runtime_usable returns a boolean without throwing."""
         usable, reason = check_cuda_runtime_usable()
         self.assertIsInstance(usable, bool)
-        self.assertIsInstance(reason, str)
+        if usable:
+            self.assertIsNone(reason)
+        else:
+            self.assertIsInstance(reason, str)
         print(f"CUDA usable on this system: {usable} (Reason: {reason})")
 
     def test_resolve_hardware_mode_cpu(self):
@@ -94,7 +103,8 @@ class TestTranscriptionHardwareFix(unittest.TestCase):
 
     def test_stale_job_recovery(self):
         """Stale jobs older than 15 minutes in active states must be automatically failed."""
-        job_id = f"test_stale_{int(os.getpid())}"
+        import uuid
+        job_id = f"test_stale_{uuid.uuid4().hex[:8]}"
         dummy_path = Path("D:/Clipper Ai/test_speech.mp4")
         create_job(
             job_id=job_id,

@@ -1,4 +1,4 @@
-# System Architecture — Clipper AI
+# System Architecture — Ezy-Clipper
 
 ## 1. Decision
 

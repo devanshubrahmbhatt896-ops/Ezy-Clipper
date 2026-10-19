@@ -1,4 +1,4 @@
-# Step-by-Step MVP Plan — Clipper AI
+# Step-by-Step MVP Plan — Ezy-Clipper
 
 Target: one-person build in Antigravity, on Windows, with no required paid APIs. Estimate is a planning aid, not a guarantee; speed depends on setup and hardware.
 
