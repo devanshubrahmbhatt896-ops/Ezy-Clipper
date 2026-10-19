@@ -1,4 +1,4 @@
-# API Contract — Clipper AI MVP
+# API Contract — Ezy-Clipper MVP
 
 Base URL: `http://127.0.0.1:8000`
 
@@ -75,7 +75,7 @@ SSRF and Security:
 - Every redirect destination is re-validated before connecting. Maximum 3 redirects allowed (`TOO_MANY_REDIRECTS`).
 - Embedded credentials in URLs are rejected (`422 CREDENTIALS_NOT_ALLOWED`).
 - Streaming portal pages (YouTube, TikTok, Instagram) return `422 UNSUPPORTED_PLATFORM` with actionable guidance to upload the local file directly.
-- Download is streamed in bounded chunks to disk and subject to `MAX_UPLOAD_MB` and timeout limits.
+- Download is streamed in bounded chunks to disk without fixed size caps, bounded only by host storage and timeout limits.
 
 ## 2.2. YouTube URL Inspection (Phase 9)
 
@@ -107,7 +107,7 @@ Response `200 OK`:
   "media_access_permitted": false,
   "media_access_message": "YouTube Terms of Service and official Developer Policies prohibit downloading, storing, or creating derivative works from YouTube audiovisual content without explicit prior written permission from YouTube and the copyright owners. The official YouTube Data API v3 provides video metadata, but does not provide an authorized endpoint or stream URL to download raw video files (.mp4).",
   "supported_action": "authorized_upload",
-  "guidance": "To edit this video with Clipper AI: If you are the content creator or have permission, download the original video file directly from YouTube Studio (or your local media archive) and upload it via the File Upload tab. Direct video file uploads and self-hosted direct video URLs remain fully supported.",
+  "guidance": "To edit this video with Ezy-Clipper: If you are the content creator or have permission, download the original video file directly from YouTube Studio (or your local media archive) and upload it via the File Upload tab. Direct video file uploads and self-hosted direct video URLs remain fully supported.",
   "error": null
 }
 ```
@@ -187,7 +187,7 @@ Response `200 OK`:
       "id": 0,
       "start": 0.0,
       "end": 3.4,
-      "text": "Welcome to Clipper AI.",
+      "text": "Welcome to Ezy-Clipper.",
       "avg_logprob": -0.15,
       "no_speech_prob": 0.01
     }
@@ -339,7 +339,9 @@ Accept a URL only if the adapter supports the source and the user confirms autho
 ```
 
 Suggested error codes:
-- `FILE_TOO_LARGE`
+- `INSUFFICIENT_DISK_SPACE`: Workspace volume has insufficient space to store the incoming media stream or upload. Returns HTTP 507 or 422 with actionable guidance.
+- `FILE_TOO_LARGE`: Optional error returned only if administrator has explicitly configured a custom `MAX_UPLOAD_MB` or `MAX_DOWNLOAD_SIZE_MB` limit.
+- `EMPTY_FILE`: Uploaded file contains 0 bytes.
 - `UNSUPPORTED_MEDIA`
 - `VIDEO_TOO_SHORT`
 - `NO_AUDIO_TRACK`

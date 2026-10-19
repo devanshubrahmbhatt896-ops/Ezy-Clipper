@@ -9,7 +9,7 @@ from typing import List, Optional, Tuple
 from app.cancellation import run_cancellable_subprocess
 from app.config import settings
 
-logger = logging.getLogger("clipper.thumbnails")
+logger = logging.getLogger("ezy_clipper.thumbnails")
 
 
 def is_frame_black(image_path: Path) -> bool:

@@ -10,11 +10,11 @@ import urllib.parse
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
-from app.config import settings
-from app.ingestion.base import IngestionError, check_cancellation, check_disk_space
+from app.config import get_max_download_bytes, get_max_download_mb, settings
+from app.ingestion.base import IngestionError, check_cancellation, check_disk_space, check_runtime_free_space
 from app.media import sanitize_filename
 
-logger = logging.getLogger("clipper.url_import")
+logger = logging.getLogger("ezy_clipper.url_import")
 
 
 class UrlImportError(IngestionError):
@@ -274,7 +274,10 @@ def download_video_from_url(
 
     # Pre-flight resource and cancellation checks
     check_cancellation(cancel_event)
-    check_disk_space(job_source_dir)
+    try:
+        check_disk_space(job_source_dir)
+    except IngestionError as err:
+        raise UrlImportError(err.code, err.message, err.action)
 
     job_source_dir.mkdir(parents=True, exist_ok=True)
     temp_download_path = job_source_dir / "download.tmp"
@@ -312,7 +315,7 @@ def download_video_from_url(
                     "GET",
                     req_path,
                     headers={
-                        "User-Agent": "ClipperAI-VideoImporter/1.0",
+                        "User-Agent": "Ezy-Clipper-VideoImporter/1.0",
                         "Accept": "video/*,*/*;q=0.8",
                     },
                 )
@@ -361,7 +364,7 @@ def download_video_from_url(
                 raise UrlImportError(
                     "HTTP_FORBIDDEN",
                     f"Remote server returned HTTP {response.status} (Access Denied / Forbidden).",
-                    "The video requires authorization or access controls that Clipper AI cannot bypass. Upload the video directly.",
+                    "The video requires authorization or access controls that Ezy-Clipper cannot bypass. Upload the video directly.",
                 )
             if response.status == 404:
                 conn.close()
@@ -393,25 +396,43 @@ def download_video_from_url(
                 )
 
             # Check Content-Length header if present
+            max_bytes = get_max_download_bytes()
+            max_mb = get_max_download_mb()
             cl_header = response.getheader("Content-Length")
             expected_total: Optional[int] = None
             if cl_header:
                 try:
                     cl_val = int(cl_header.strip())
                     expected_total = cl_val
-                    if cl_val > settings.MAX_UPLOAD_BYTES:
+                    # Only enforce if an explicit admin limit was configured
+                    if max_bytes is not None and cl_val > max_bytes:
                         conn.close()
+                        cl_str = f"{cl_val / (1024 * 1024):.1f} MB" if cl_val >= 1024 * 1024 else f"{cl_val / (1024 * 1024):.2f} MB"
                         raise UrlImportError(
                             "FILE_TOO_LARGE",
-                            f"Remote video size ({cl_val // (1024 * 1024)} MB) exceeds maximum limit of {settings.MAX_UPLOAD_MB} MB.",
-                            f"Choose a video smaller than {settings.MAX_UPLOAD_MB} MB.",
+                            f"Remote video size ({cl_str}) exceeds maximum limit of {max_mb} MB.",
+                            f"Choose a video smaller than {max_mb} MB.",
                         )
                     check_disk_space(job_source_dir, required_bytes=cl_val)
+                except IngestionError as err:
+                    conn.close()
+                    raise UrlImportError(err.code, err.message, err.action)
                 except ValueError:
-                    pass
+                    try:
+                        check_disk_space(job_source_dir, required_bytes=0)
+                    except IngestionError as err:
+                        conn.close()
+                        raise UrlImportError(err.code, err.message, err.action)
+            else:
+                try:
+                    check_disk_space(job_source_dir, required_bytes=0)
+                except IngestionError as err:
+                    conn.close()
+                    raise UrlImportError(err.code, err.message, err.action)
 
             # Stream response body to disk
             chunk_size = 64 * 1024  # 64 KB
+            chunks_since_disk_check = 0
             try:
                 with open(temp_download_path, "wb") as f_out:
                     while True:
@@ -427,20 +448,33 @@ def download_video_from_url(
                         if not chunk:
                             break
                         bytes_written += len(chunk)
-                        if bytes_written > settings.MAX_UPLOAD_BYTES:
+                        chunks_since_disk_check += 1
+
+                        if max_bytes is not None and bytes_written > max_bytes:
                             conn.close()
+                            bw_str = f"{bytes_written / (1024 * 1024):.1f} MB" if bytes_written >= 1024 * 1024 else f"{bytes_written / (1024 * 1024):.2f} MB"
                             raise UrlImportError(
                                 "FILE_TOO_LARGE",
-                                f"Downloaded stream exceeded maximum limit of {settings.MAX_UPLOAD_MB} MB.",
-                                f"Choose a video smaller than {settings.MAX_UPLOAD_MB} MB.",
+                                f"Downloaded stream ({bw_str}) exceeded maximum limit of {max_mb} MB.",
+                                f"Choose a video smaller than {max_mb} MB.",
                             )
+
                         f_out.write(chunk)
+
+                        # Runtime disk safety check every ~32 MB (500 chunks)
+                        if chunks_since_disk_check >= 500:
+                            chunks_since_disk_check = 0
+                            try:
+                                check_runtime_free_space(job_source_dir)
+                            except IngestionError as err:
+                                conn.close()
+                                raise UrlImportError(err.code, err.message, err.action)
+
                         if progress_cb:
-                            pct = (
-                                min(100.0, (bytes_written / expected_total) * 100.0)
-                                if expected_total and expected_total > 0
-                                else 0.0
-                            )
+                            if expected_total and expected_total > 0:
+                                pct = min(99.0, (bytes_written / expected_total) * 100.0) if bytes_written < expected_total else 99.0
+                            else:
+                                pct = 0.0
                             progress_cb(pct, bytes_written, expected_total or 0)
             except (socket.timeout, TimeoutError):
                 conn.close()
@@ -448,6 +482,13 @@ def download_video_from_url(
                     "DOWNLOAD_TIMEOUT",
                     f"Download timed out after {timeout_seconds} seconds.",
                     "The remote host was too slow to transfer the video stream.",
+                )
+            except (ConnectionError, http.client.IncompleteRead, http.client.RemoteDisconnected, OSError) as exc:
+                conn.close()
+                raise UrlImportError(
+                    "DOWNLOAD_FAILED",
+                    f"Network connection interrupted during media download: {exc}",
+                    "Check network connectivity or retry with an alternative URL.",
                 )
             finally:
                 conn.close()

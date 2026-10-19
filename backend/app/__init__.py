@@ -1,1 +1,1 @@
-"""Clipper AI backend package."""
+"""Ezy-Clipper backend package."""

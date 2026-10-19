@@ -10,8 +10,11 @@ import {
   getClipStreamUrl,
   getClipDownloadUrl,
   getClipThumbnailUrl,
+  getJobExportPackageUrl,
   inspectYouTubeUrl,
   fetchHardwareInfo,
+  fetchSystemCapabilities,
+  refreshSystemCapabilities,
   fetchProjects,
   createProject,
   updateProject,
@@ -22,8 +25,19 @@ import {
   uploadCustomThumbnail,
   resetClipThumbnail,
   regenerateClipThumbnail,
+  updateTranscript,
+  rerenderClip,
+  fetchStorageStats,
+  cleanupStorage,
+  updateClipMetadata,
+  reselectCandidates,
+  importAIClipToEditor,
 } from './lib/api';
+import { TimelineTrimmer } from './components/TimelineTrimmer';
+import CUDASetupModal from './components/CUDASetupModal';
+import VideoEditor from './components/editor/VideoEditor';
 import './App.css';
+
 
 const DURATIONS = [10, 20, 30, 45, 60];
 const RATIOS = [
@@ -31,7 +45,7 @@ const RATIOS = [
   { id: '1:1', label: 'Square 1:1', desc: 'LinkedIn / Feed', icon: 'crop_square' },
   { id: '16:9', label: 'Wide 16:9', desc: 'Landscape TV', icon: 'crop_16_9' },
 ];
-const CAPTION_STYLES = ['Clean', 'Bold', 'Minimal', 'None'];
+const CAPTION_STYLES = ['Clean', 'Bold Creator', 'Cinematic', 'Gaming', 'Minimal', 'None'];
 const CLIP_PRESETS = [3, 5, 10, 15, 20];
 const HARDWARE_MODES = [
   { id: 'auto', label: 'Auto (Best)' },
@@ -39,7 +53,6 @@ const HARDWARE_MODES = [
   { id: 'cpu', label: 'CPU (Safe)' },
 ];
 const ALLOWED_EXTS = ['.mp4', '.mov', '.webm', '.mkv'];
-const MAX_UPLOAD_SIZE_BYTES = 1000 * 1024 * 1024; // 1000 MB
 
 const PIPELINE_STAGES = [
   { key: 'downloading', step: 1, label: 'Ingestion', detail: 'Downloading / importing media' },
@@ -51,7 +64,7 @@ const PIPELINE_STAGES = [
   { key: 'finalizing', step: 7, label: 'Finalizing', detail: 'Project asset persistence & sync' },
 ];
 
-const STITCH_LOGO_URL = 'https://lh3.googleusercontent.com/aida-public/AB6AXuCnqbsBdSzpLft3YEtWt7xFgZc_ilR-tdRVNZZyvhu8aNUoA0FF9mWBWJjhFABYIXTY3Z40EOqzj-qTxrWP24AbvOYWz9oNSzhs2Qit50hDHcOIiviiSecWfI9wokEuLa8WsybZrcTxEnSszjRA1-xTB-nm2NlQnM2BhY19wN255UJMvwsqNckSvW52m1ceDbyNjyOiEaOCr31dyNythmpv9Ul1T-HdP2seqMqRPre_lZxoN0gN-dOcFQ';
+const STITCH_LOGO_URL = '/favicon.svg';
 const NEUTRAL_THUMBNAIL_PLACEHOLDER =
   "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='400' height='711' viewBox='0 0 400 711' fill='%230f172a'><rect width='100%' height='100%' fill='%23131722'/><rect x='10' y='10' width='380' height='691' rx='16' fill='%231b2030' stroke='%232a324b' stroke-width='2'/><circle cx='200' cy='320' r='48' fill='%23262f48'/><path d='M188 296 L224 320 L188 344 Z' fill='%2364748b'/><text x='200' y='405' fill='%2394a3b8' font-family='sans-serif' font-size='14' font-weight='600' text-anchor='middle'>Keyframe Frame</text><text x='200' y='430' fill='%2364748b' font-family='sans-serif' font-size='12' text-anchor='middle'>Extracting Real Video Frame...</text></svg>";
 
@@ -62,13 +75,6 @@ function formatBytes(bytes) {
   const sizes = ['Bytes', 'KB', 'MB', 'GB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
-}
-
-function formatDuration(sec) {
-  if (sec == null) return '--';
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${m > 0 ? `${m}m ` : ''}${s}s (${sec.toFixed(1)}s)`;
 }
 
 function formatTimeOnly(sec) {
@@ -123,7 +129,7 @@ function isUnsupportedPlatformUrl(url) {
 function getStageStepIndex(status) {
   if (status === 'downloading' || status === 'queued') return 1;
   if (status === 'validating') return 2;
-  if (status === 'transcribing') return 3;
+  if (status === 'transcribing' || status === 'recovering' || status === 'retrying') return 3;
   if (status === 'selecting') return 4;
   if (status === 'rendering') return 5;
   if (status === 'generating_thumbnails') return 6;
@@ -134,12 +140,15 @@ function getStageStepIndex(status) {
 
 function App() {
   // Navigation tabs
-  const [activeTab, setActiveTab] = useState('new'); // 'new' | 'projects' | 'settings'
+  const [activeTab, setActiveTab] = useState('new'); // 'new' | 'projects' | 'settings' | 'editor'
+  const [editorProjectId, setEditorProjectId] = useState(null);
+  const [openingInEditor, setOpeningInEditor] = useState(false);
 
   // Settings & Configuration
   const [selectedDuration, setSelectedDuration] = useState(30);
   const [selectedRatio, setSelectedRatio] = useState('9:16');
   const [selectedCaptionStyle, setSelectedCaptionStyle] = useState('clean');
+  const [smartFraming, setSmartFraming] = useState(true);
   const [instructions, setInstructions] = useState('');
   const [sourceType, setSourceType] = useState('upload'); // 'upload' | 'url'
   const [urlInput, setUrlInput] = useState('');
@@ -152,6 +161,8 @@ function App() {
   // Feature 6: Hardware Preference
   const [hardwarePreference, setHardwarePreference] = useState('auto');
   const [hardwareInfo, setHardwareInfo] = useState(null);
+  const [systemCapabilities, setSystemCapabilities] = useState(null);
+  const [capabilitiesLoading, setCapabilitiesLoading] = useState(false);
 
   // Feature 5, 8, 9: Project-First Workflow & Project Management
   const [projects, setProjects] = useState([]);
@@ -172,7 +183,6 @@ function App() {
 
   // Source URL classifications
   const isYt = isYouTubeUrl(urlInput);
-  const isUnsupported = isUnsupportedPlatformUrl(urlInput);
 
   // YouTube Inspection
   const [ytMeta, setYtMeta] = useState(null);
@@ -188,7 +198,13 @@ function App() {
   // Processing lifecycle & Telemetry
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [activeJobId, setActiveJobId] = useState(null);
+  const [activeJobId, setActiveJobId] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('job_id') || null;
+    } catch {
+      return null;
+    }
+  });
   const [jobStatus, setJobStatus] = useState(null);
   const [jobError, setJobError] = useState(null);
 
@@ -200,16 +216,55 @@ function App() {
   const [elapsedTimer, setElapsedTimer] = useState(0);
   const elapsedTimerRef = useRef(null);
 
-  // Results
+  // Results & Transcript
   const [transcriptData, setTranscriptData] = useState(null);
   const [candidatesData, setCandidatesData] = useState(null);
   const [selectedDurationFilter, setSelectedDurationFilter] = useState('all');
 
-  // Preview Modal
+  // Phase 2: Transcript & Caption Editor States
+  const [showTranscriptModal, setShowTranscriptModal] = useState(false);
+  const [transcriptSearch, setTranscriptSearch] = useState('');
+  const [editedSegments, setEditedSegments] = useState([]);
+  const [isTranscriptDirty, setIsTranscriptDirty] = useState(false);
+  const [transcriptSaveLoading, setTranscriptSaveLoading] = useState(false);
+  const [transcriptSaveSuccess, setTranscriptSaveSuccess] = useState(null);
+  const [transcriptSaveError, setTranscriptSaveError] = useState(null);
+  const [rerenderLoading, setRerenderLoading] = useState(null);
+  const [rerenderSuccess, setRerenderSuccess] = useState(null);
+  const [rerenderError, setRerenderError] = useState(null);
+
+  // Preview Modal & Trimmer
   const [previewModalClip, setPreviewModalClip] = useState(null);
   const [previewVideoLoading, setPreviewVideoLoading] = useState(false);
   const [previewVideoError, setPreviewVideoError] = useState(null);
   const [modalRatio, setModalRatio] = useState('9:16');
+  const [trimRenderLoading, setTrimRenderLoading] = useState(false);
+  const [trimRenderError, setTrimRenderError] = useState(null);
+  const [trimRenderSuccess, setTrimRenderSuccess] = useState(null);
+  const previewVideoRef = useRef(null);
+
+  // Phase 4: Batch Export Package
+  const [exportPackageLoading, setExportPackageLoading] = useState(false);
+  const [exportPackageError, setExportPackageError] = useState(null);
+
+  // Phase 5: Creator Metadata & Candidate Intelligence
+  const [metaEditTitle, setMetaEditTitle] = useState('');
+  const [metaEditDescription, setMetaEditDescription] = useState('');
+  const [metaEditHashtags, setMetaEditHashtags] = useState('');
+  const [metaEditPlatform, setMetaEditPlatform] = useState('');
+  const [metaSaving, setMetaSaving] = useState(false);
+  const [metaSaveSuccess, setMetaSaveSuccess] = useState(null);
+  const [metaSaveError, setMetaSaveError] = useState(null);
+  const [reselectLoading, setReselectLoading] = useState(false);
+  const [reselectError, setReselectError] = useState(null);
+  const [showReselectModal, setShowReselectModal] = useState(false);
+  const [reselectCount, setReselectCount] = useState(3);
+
+  // Phase 4: Storage Stats & Cleanup
+  const [storageStats, setStorageStats] = useState(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageActionMsg, setStorageActionMsg] = useState(null);
+  const [storageActionError, setStorageActionError] = useState(null);
 
   // Phase 22: Custom Thumbnail Editor & Explorer States
   const [thumbnailModalClip, setThumbnailModalClip] = useState(null);
@@ -226,7 +281,14 @@ function App() {
   // Health
   const [healthLoading, setHealthLoading] = useState(true);
   const [healthStatus, setHealthStatus] = useState(null);
-  const [healthError, setHealthError] = useState(null);
+
+  // Phase 6 & GPU Setup: Diagnostics & Modals
+  const [showAboutModal, setShowAboutModal] = useState(false);
+  const [showCUDASetupModal, setShowCUDASetupModal] = useState(false);
+  const [showCleanupConfirmModal, setShowCleanupConfirmModal] = useState(false);
+  const [isMetaDirty, setIsMetaDirty] = useState(false);
+  const [showUnsavedTranscriptModal, setShowUnsavedTranscriptModal] = useState(false);
+  const [showUnsavedMetaModal, setShowUnsavedMetaModal] = useState(false);
 
   // Switch Active Project
   const selectProject = useCallback((proj) => {
@@ -254,13 +316,28 @@ function App() {
     }
   }, []);
 
-  // Refresh Hardware Info
+  // Refresh Hardware Info & System Capabilities
+  const refreshCapabilities = useCallback(async (force = false) => {
+    setCapabilitiesLoading(true);
+    try {
+      const res = force ? await refreshSystemCapabilities() : await fetchSystemCapabilities();
+      if (res.ok && res.data) {
+        setSystemCapabilities(res.data);
+      }
+    } catch (err) {
+      console.error('Failed to load system capabilities:', err);
+    } finally {
+      setCapabilitiesLoading(false);
+    }
+  }, []);
+
   const refreshHardware = useCallback(async () => {
     const info = await fetchHardwareInfo();
     if (info.ok && info.data) {
       setHardwareInfo(info.data);
     }
-  }, []);
+    refreshCapabilities();
+  }, [refreshCapabilities]);
 
   // System Health
   const checkHealth = useCallback(async () => {
@@ -268,20 +345,64 @@ function App() {
     const result = await fetchHealth();
     if (result.connected && result.data) {
       setHealthStatus(result.data);
-      setHealthError(null);
     } else {
       setHealthStatus(null);
-      setHealthError(result.error || 'Backend unreachable');
     }
     setHealthLoading(false);
     refreshHardware();
-  }, [refreshHardware]);
+    refreshCapabilities();
+  }, [refreshHardware, refreshCapabilities]);
+
+  // Phase 4: Storage Reporting & Cleanup Handlers
+  const loadStorageStats = useCallback(async () => {
+    setStorageLoading(true);
+    setStorageActionError(null);
+    try {
+      const stats = await fetchStorageStats();
+      setStorageStats(stats);
+    } catch (err) {
+      setStorageActionError(err?.message || 'Failed to load storage statistics.');
+    } finally {
+      setStorageLoading(false);
+    }
+  }, []);
+
+  const handleStorageCleanupAction = useCallback(async (dryRun = false) => {
+    setStorageLoading(true);
+    setStorageActionError(null);
+    setStorageActionMsg(null);
+    try {
+      const res = await cleanupStorage({ cleanTemp: true, cleanFailedJobs: false, dryRun });
+      setStorageActionMsg(res?.message || 'Storage cleanup complete.');
+      const stats = await fetchStorageStats();
+      setStorageStats(stats);
+    } catch (err) {
+      setStorageActionError(err?.message || 'Failed to perform storage cleanup.');
+    } finally {
+      setStorageLoading(false);
+    }
+  }, []);
 
   // Initial Load: Health, Hardware & Projects
   useEffect(() => {
     let active = true;
-    checkHealth();
-    refreshHardware();
+
+    fetchHealth()
+      .then((result) => {
+        if (!active) return;
+        if (result.connected && result.data) {
+          setHealthStatus(result.data);
+        } else {
+          setHealthStatus(null);
+        }
+        setHealthLoading(false);
+        refreshHardware();
+      })
+      .catch(() => {
+        if (!active) return;
+        setHealthStatus(null);
+        setHealthLoading(false);
+      });
 
     fetchProjects()
       .then((pList) => {
@@ -302,7 +423,7 @@ function App() {
         setClientError({
           code: err.code || 'PROJECTS_LOAD_FAILED',
           message: err.message || 'Failed to load projects.',
-          action: 'Ensure the Clipper AI backend is running on 127.0.0.1:8000.',
+          action: 'Ensure the Ezy-Clipper backend is running on 127.0.0.1:8000.',
         });
       });
 
@@ -310,6 +431,7 @@ function App() {
       active = false;
     };
   }, [checkHealth, refreshHardware, selectProject]);
+
 
   // Inspect YouTube URL on debounced input
   useEffect(() => {
@@ -445,15 +567,6 @@ function App() {
       return;
     }
 
-    if (file.size > MAX_UPLOAD_SIZE_BYTES) {
-      setClientError({
-        code: 'FILE_TOO_LARGE',
-        message: `File size (${formatBytes(file.size)}) exceeds maximum limit of 1000 MB.`,
-        action: 'Please choose a smaller video under 1000 MB.',
-      });
-      return;
-    }
-
     if (file.size === 0) {
       setClientError({
         code: 'EMPTY_FILE',
@@ -541,6 +654,7 @@ function App() {
         projectId: proj.project_id,
         targetClipCount: targetClipCount,
         hardwarePreference: hardwarePreference,
+        smartFraming: smartFraming,
         onProgress: (percent) => setUploadProgress(percent),
       });
 
@@ -599,6 +713,7 @@ function App() {
         projectId: proj.project_id,
         targetClipCount: targetClipCount,
         hardwarePreference: hardwarePreference,
+        smartFraming: smartFraming,
       });
 
       setActiveJobId(resp.job_id);
@@ -794,7 +909,7 @@ function App() {
       console.error('Failed to open storage folder:', err);
       setExplorerError({
         message: err.message || 'Unable to open directory in Windows File Explorer.',
-        path: err.path || (targetType === 'downloads' ? 'Videos\\Clipper AI\\Downloaded videos' : ''),
+        path: err.path || (targetType === 'downloads' ? 'Videos\\Ezy-Clipper\\Downloaded videos' : ''),
       });
     }
   };
@@ -953,12 +1068,293 @@ function App() {
     setModalRatio(cand.aspect_ratio || selectedRatio);
     setPreviewVideoLoading(true);
     setPreviewVideoError(null);
+    setMetaEditTitle(cand.custom_title || cand.suggested_title || '');
+    setMetaEditDescription(cand.custom_description || cand.suggested_description || '');
+    setMetaEditHashtags((cand.custom_hashtags || cand.suggested_hashtags || []).join(' '));
+    setMetaEditPlatform(cand.custom_target_platform || cand.target_platform || 'YouTube Shorts / TikTok / Instagram Reels');
+    setMetaSaveSuccess(null);
+    setMetaSaveError(null);
+    setIsMetaDirty(false);
   };
 
   const handleClosePreview = () => {
     setPreviewModalClip(null);
     setPreviewVideoLoading(false);
     setPreviewVideoError(null);
+    setMetaSaveSuccess(null);
+    setMetaSaveError(null);
+    setIsMetaDirty(false);
+  };
+
+  const handleRequestClosePreview = () => {
+    if (isMetaDirty) {
+      setShowUnsavedMetaModal(true);
+    } else {
+      handleClosePreview();
+    }
+  };
+
+  const handleOpenInEditor = async (cand) => {
+    if (!activeJobId || !cand || openingInEditor) return;
+    setOpeningInEditor(true);
+    // Unmount the preview modal and its HTML5 <video> player first to release any open file handles on Windows
+    if (previewModalClip) {
+      handleClosePreview();
+    }
+    try {
+      const resp = await importAIClipToEditor({
+        jobId: activeJobId,
+        clipId: cand.candidate_id,
+        addToTimeline: true,
+      });
+      if (resp?.project) {
+        setEditorProjectId(resp.project.project_id);
+      }
+      setActiveTab('editor');
+    } catch (err) {
+      alert(`Could not open clip in editor: ${err.message}`);
+    } finally {
+      setOpeningInEditor(false);
+    }
+  };
+
+
+  const handleSaveCreatorMetadata = async () => {
+    if (!activeJobId || !previewModalClip) return;
+    setMetaSaving(true);
+    setMetaSaveSuccess(null);
+    setMetaSaveError(null);
+    try {
+      const parsedTags = metaEditHashtags
+        .split(/[\s,]+/)
+        .map((t) => (t.startsWith('#') ? t : `#${t}`).trim())
+        .filter((t) => t.length > 1);
+
+      const updated = await updateClipMetadata(activeJobId, previewModalClip.candidate_id, {
+        title: metaEditTitle,
+        description: metaEditDescription,
+        hashtags: parsedTags,
+        target_platform: metaEditPlatform,
+      });
+
+      setPreviewModalClip((prev) => (prev ? { ...prev, ...updated } : prev));
+      setCandidatesData((prev) => {
+        if (!prev?.candidates) return prev;
+        return {
+          ...prev,
+          candidates: prev.candidates.map((c) =>
+            c.candidate_id === previewModalClip.candidate_id ? { ...c, ...updated } : c
+          ),
+        };
+      });
+      setIsMetaDirty(false);
+      setMetaSaveSuccess('Creator metadata saved to manifest and clip exports!');
+    } catch (err) {
+      setMetaSaveError(err.message || 'Failed saving creator metadata');
+    } finally {
+      setMetaSaving(false);
+    }
+  };
+
+  const handleReselectCandidates = async (countOverride) => {
+    if (!activeJobId) return;
+    const countToUse = countOverride || reselectCount || targetClipCount;
+    setReselectLoading(true);
+    setReselectError(null);
+    try {
+      const resp = await reselectCandidates(activeJobId, {
+        target_clip_count: countToUse,
+        durations: selectedDurations,
+        instructions: instructionsPrompt,
+      });
+      if (resp?.candidates) {
+        setCandidatesData(resp);
+        setShowReselectModal(false);
+      }
+    } catch (err) {
+      setReselectError(err.message || 'Failed re-selecting candidate clips');
+    } finally {
+      setReselectLoading(false);
+    }
+  };
+
+  // Phase 2: Transcript & Caption Editor Handlers
+  const openTranscriptEditor = useCallback(async () => {
+    setShowTranscriptModal(true);
+    setTranscriptSaveSuccess(null);
+    setTranscriptSaveError(null);
+    setRerenderSuccess(null);
+    setRerenderError(null);
+    let currentData = transcriptData;
+    if (!currentData && activeJobId) {
+      const resp = await fetchTranscript(activeJobId);
+      if (resp.ok && resp.data) {
+        setTranscriptData(resp.data);
+        currentData = resp.data;
+      }
+    }
+    if (currentData?.segments) {
+      setEditedSegments(JSON.parse(JSON.stringify(currentData.segments)));
+    } else {
+      setEditedSegments([]);
+    }
+    setIsTranscriptDirty(false);
+  }, [activeJobId, transcriptData]);
+
+  const handleRequestCloseTranscriptModal = () => {
+    if (isTranscriptDirty) {
+      setShowUnsavedTranscriptModal(true);
+    } else {
+      setShowTranscriptModal(false);
+    }
+  };
+
+  const handleSegmentTextChange = (segIdx, newText) => {
+    setEditedSegments((prev) => {
+      const next = [...prev];
+      const target = { ...next[segIdx], text: newText };
+      next[segIdx] = target;
+      return next;
+    });
+    setIsTranscriptDirty(true);
+    setTranscriptSaveSuccess(null);
+  };
+
+  const handleWordTextChange = (segIdx, wordIdx, newWordText) => {
+    setEditedSegments((prev) => {
+      const next = [...prev];
+      const seg = { ...next[segIdx] };
+      if (seg.words && seg.words[wordIdx]) {
+        const words = [...seg.words];
+        words[wordIdx] = { ...words[wordIdx], word: newWordText };
+        seg.words = words;
+        seg.text = words.map((w) => w.word).join(' ');
+        next[segIdx] = seg;
+      }
+      return next;
+    });
+    setIsTranscriptDirty(true);
+    setTranscriptSaveSuccess(null);
+  };
+
+  const handleSaveTranscript = async () => {
+    if (!activeJobId || !editedSegments.length || transcriptSaveLoading) return;
+    setTranscriptSaveLoading(true);
+    setTranscriptSaveError(null);
+    setTranscriptSaveSuccess(null);
+
+    const resp = await updateTranscript(activeJobId, {
+      segments: editedSegments,
+      version: transcriptData?.version,
+    });
+
+    if (resp.ok && resp.data) {
+      setTranscriptData(resp.data);
+      setEditedSegments(JSON.parse(JSON.stringify(resp.data.segments)));
+      setIsTranscriptDirty(false);
+      setTranscriptSaveSuccess(`Saved successfully (Version ${resp.data.version}). Rendered clip cache refreshed.`);
+    } else {
+      setTranscriptSaveError(
+        resp.error?.message || 'Failed to save transcript. Please check your changes.'
+      );
+    }
+    setTranscriptSaveLoading(false);
+  };
+
+  const handleRerenderClipAction = async (clipId) => {
+    if (!activeJobId || !clipId || rerenderLoading) return;
+    setRerenderLoading(clipId);
+    setRerenderError(null);
+    setRerenderSuccess(null);
+
+    const resp = await rerenderClip(activeJobId, clipId, {
+      aspectRatio: selectedRatio,
+      captionStyle: selectedCaptionStyle.toLowerCase(),
+      force: true,
+      smartFraming: smartFraming,
+    });
+
+    if (resp.ok && resp.data) {
+      setThumbnailVersion((prev) => ({
+        ...prev,
+        [clipId]: Date.now(),
+      }));
+      setRerenderSuccess(`Clip ${clipId} re-rendered with updated captions!`);
+    } else {
+      setRerenderError(resp.error?.message || `Failed to re-render clip ${clipId}.`);
+    }
+    setRerenderLoading(null);
+  };
+
+  // Phase 4: Timeline Trimmer Handler
+  const handleSaveTrim = async (newStart, newEnd) => {
+    if (!activeJobId || !previewModalClip || trimRenderLoading) return;
+    setTrimRenderLoading(true);
+    setTrimRenderError(null);
+    setTrimRenderSuccess(null);
+
+    const cid = previewModalClip.candidate_id;
+    const resp = await rerenderClip(activeJobId, cid, {
+      aspectRatio: modalRatio,
+      captionStyle: selectedCaptionStyle.toLowerCase(),
+      force: true,
+      smartFraming,
+      startSeconds: newStart,
+      endSeconds: newEnd,
+    });
+
+    if (resp.ok && resp.data) {
+      const dur = Math.round((newEnd - newStart) * 10) / 10;
+      setPreviewModalClip((prev) => (prev ? {
+        ...prev,
+        start_seconds: newStart,
+        end_seconds: newEnd,
+        duration_seconds: dur,
+        is_trimmed: true,
+      } : null));
+
+      setCandidatesData((prev) => {
+        if (!prev || !prev.candidates) return prev;
+        return {
+          ...prev,
+          candidates: prev.candidates.map((c) =>
+            c.candidate_id === cid
+              ? { ...c, start_seconds: newStart, end_seconds: newEnd, duration_seconds: dur, is_trimmed: true }
+              : c
+          ),
+        };
+      });
+
+      setThumbnailVersion((prev) => ({
+        ...prev,
+        [cid]: Date.now(),
+      }));
+
+      setTrimRenderSuccess(`Trim applied (${newStart.toFixed(1)}s – ${newEnd.toFixed(1)}s) and re-rendered successfully!`);
+    } else {
+      setTrimRenderError(resp.error?.message || `Failed to re-render trimmed clip ${cid}.`);
+    }
+    setTrimRenderLoading(false);
+  };
+
+  // Phase 4: Batch Export Package Handler
+  const handleDownloadExportPackage = () => {
+    if (!activeJobId || exportPackageLoading) return;
+    setExportPackageLoading(true);
+    setExportPackageError(null);
+    try {
+      const exportUrl = getJobExportPackageUrl(activeJobId);
+      const link = document.createElement('a');
+      link.href = exportUrl;
+      link.setAttribute('download', `${activeJobId}_export_package.zip`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err) {
+      setExportPackageError(err?.message || 'Failed to initiate export package download.');
+    } finally {
+      setTimeout(() => setExportPackageLoading(false), 1200);
+    }
   };
 
   const isJobRunning = Boolean(
@@ -988,10 +1384,17 @@ function App() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {/* Logo & Brand Header */}
           <div className="brand-section">
-            <img src={STITCH_LOGO_URL} alt="Clipper AI Logo" className="brand-logo-img" />
+            <img src={STITCH_LOGO_URL} alt="Ezy-Clipper Logo" className="brand-logo-img" />
             <div className="brand-title-group">
-              <h1>Clipper AI</h1>
-              <span className="brand-version-badge">Studio v2.4 • Phase 21</span>
+              <h1>Ezy-Clipper</h1>
+              <span
+                className="brand-version-badge"
+                onClick={() => setShowAboutModal(true)}
+                style={{ cursor: 'pointer' }}
+                title="View About & System Diagnostics"
+              >
+                v0.2.0-mvp
+              </span>
             </div>
           </div>
 
@@ -1009,19 +1412,42 @@ function App() {
               </button>
               <button
                 type="button"
+                className={`nav-item ${activeTab === 'editor' ? 'active' : ''}`}
+                onClick={() => setActiveTab('editor')}
+              >
+                <span className="material-symbols-outlined">video_settings</span>
+                <span>Video Editor</span>
+              </button>
+              <button
+                type="button"
                 className={`nav-item ${activeTab === 'projects' ? 'active' : ''}`}
                 onClick={() => setActiveTab('projects')}
               >
+
                 <span className="material-symbols-outlined">folder_open</span>
                 <span>My Projects ({Array.isArray(projects) ? projects.length : 0})</span>
               </button>
               <button
                 type="button"
                 className={`nav-item ${activeTab === 'settings' ? 'active' : ''}`}
-                onClick={() => setActiveTab('settings')}
+                onClick={() => {
+                  setActiveTab('settings');
+                  loadStorageStats();
+                }}
               >
                 <span className="material-symbols-outlined">settings</span>
                 <span>Settings & Storage</span>
+              </button>
+              <button
+                type="button"
+                className={`nav-item ${showAboutModal ? 'active' : ''}`}
+                onClick={() => {
+                  setShowAboutModal(true);
+                  loadStorageStats();
+                }}
+              >
+                <span className="material-symbols-outlined">info</span>
+                <span>About & Diagnostics</span>
               </button>
             </nav>
           </div>
@@ -1069,16 +1495,22 @@ function App() {
                 {healthStatus?.ffmpeg_available ? 'Ready' : 'Missing'}
               </span>
             </div>
+            <div className="engine-detail-row">
+              <span>NVENC Render</span>
+              <span className={`engine-detail-val ${systemCapabilities?.nvenc?.status === 'available' ? 'pass' : 'warn'}`}>
+                {systemCapabilities?.nvenc?.status === 'available' ? 'Verified (h264_nvenc)' : 'CPU (libx264)'}
+              </span>
+            </div>
           </div>
 
           <button
             type="button"
             className="btn-sidebar-refresh"
             onClick={checkHealth}
-            disabled={healthLoading}
+            disabled={healthLoading || capabilitiesLoading}
           >
             <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>sync</span>
-            <span>{healthLoading ? 'Checking...' : 'Re-check Status'}</span>
+            <span>{healthLoading || capabilitiesLoading ? 'Checking...' : 'Re-check Status'}</span>
           </button>
         </div>
       </aside>
@@ -1100,6 +1532,54 @@ function App() {
             <span className="telemetry-indicator-dot" />
             <span>Mode: {hardwarePreference.toUpperCase()}</span>
           </div>
+
+          {/* Capability Diagnostic Badge */}
+          {systemCapabilities && (
+            <div
+              className={`header-capability-pill cap-${
+                systemCapabilities.overall_status === 'gpu_ready'
+                  ? 'ready'
+                  : systemCapabilities.overall_status === 'partial_gpu'
+                  ? 'partial'
+                  : systemCapabilities.overall_status === 'cpu_fallback'
+                  ? 'cpu'
+                  : 'error'
+              }`}
+              title={`${systemCapabilities.summary}\n• GPU: ${systemCapabilities.gpu?.gpu_name || 'None'} (${systemCapabilities.gpu?.status})\n• NVENC: ${systemCapabilities.nvenc?.status} (${systemCapabilities.nvenc?.encoder_name})\n• Whisper: ${systemCapabilities.transcription?.active_device?.toUpperCase()} (${systemCapabilities.transcription?.active_compute_type})\n• Last Checked: ${systemCapabilities.checked_at ? new Date(systemCapabilities.checked_at).toLocaleTimeString() : 'N/A'}`}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>
+                {systemCapabilities.overall_status === 'gpu_ready'
+                  ? 'bolt'
+                  : systemCapabilities.overall_status === 'partial_gpu'
+                  ? 'memory'
+                  : systemCapabilities.overall_status === 'cpu_fallback'
+                  ? 'developer_board'
+                  : 'warning'}
+              </span>
+              <span>
+                {systemCapabilities.overall_status === 'gpu_ready'
+                  ? 'GPU Ready'
+                  : systemCapabilities.overall_status === 'partial_gpu'
+                  ? 'Partial GPU'
+                  : systemCapabilities.overall_status === 'cpu_fallback'
+                  ? 'CPU Fallback'
+                  : 'Degraded'}
+              </span>
+              <button
+                type="button"
+                className={`btn-cap-refresh ${capabilitiesLoading ? 'spinning' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  refreshCapabilities(true);
+                }}
+                title="Re-run Capability Diagnostic Audit"
+                aria-label="Refresh Capabilities"
+                disabled={capabilitiesLoading}
+              >
+                <span className="material-symbols-outlined" style={{ fontSize: '12px' }}>refresh</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="header-right">
@@ -1323,7 +1803,7 @@ function App() {
                             Drop video here, or <span style={{ color: 'var(--accent-hover)', textDecoration: 'underline' }}>browse</span>
                           </span>
                           <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                            Supports MP4, MOV, WEBM, MKV up to 1000 MB
+                            Supports MP4, MOV, WEBM, MKV • Local disk space required
                           </span>
                         </div>
                       )}
@@ -1406,7 +1886,7 @@ function App() {
                               Centralized Storage Ingestion
                             </span>
                             <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                              Acquired videos will be safely stored under: Videos\Clipper AI\Downloaded videos\
+                              Acquired videos will be safely stored under: Videos\Ezy-Clipper\Downloaded videos\
                             </span>
                           </div>
                         </div>
@@ -1524,6 +2004,31 @@ function App() {
                     </div>
                   </div>
 
+                  {/* Smart Vertical Reframing */}
+                  <div className="config-group" style={{ marginTop: '2px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <span className="material-symbols-outlined" style={{ fontSize: '18px', color: smartFraming ? 'var(--color-primary, #6366f1)' : '#94a3b8' }}>
+                          center_focus_strong
+                        </span>
+                        <span className="config-label" style={{ marginBottom: 0 }}>Smart Subject Reframing</span>
+                      </div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: '500', color: smartFraming ? 'var(--color-primary, #6366f1)' : '#94a3b8' }}>
+                        <input
+                          type="checkbox"
+                          checked={smartFraming}
+                          onChange={(e) => setSmartFraming(e.target.checked)}
+                          disabled={isFormLocked}
+                          style={{ cursor: 'pointer', accentColor: 'var(--color-primary, #6366f1)' }}
+                        />
+                        <span>{smartFraming ? 'Enabled' : 'Disabled'}</span>
+                      </label>
+                    </div>
+                    <p style={{ margin: 0, fontSize: '12px', color: 'var(--color-text-muted, #94a3b8)', lineHeight: 1.4 }}>
+                      Detects speaker / visual subject and dynamically centers vertical (9:16) & square (1:1) crops with smooth motion.
+                    </p>
+                  </div>
+
                   {/* Dynamic Captions */}
                   <div className="config-group">
                     <div className="config-label-row">
@@ -1579,6 +2084,38 @@ function App() {
                           : 'CPU int8 mode active (safe & reliable on all Windows hardware).'}
                       </span>
                     </div>
+
+                    {hardwareInfo?.gpu_detected && !hardwareInfo?.cuda_available && (
+                      <div className="cuda-setup-trigger-box" style={{
+                        marginTop: '10px',
+                        padding: '10px 12px',
+                        background: 'rgba(56, 189, 248, 0.06)',
+                        border: '1px solid rgba(56, 189, 248, 0.2)',
+                        borderRadius: '8px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                      }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span className="material-symbols-outlined" style={{ color: '#38bdf8', fontSize: '18px' }}>bolt</span>
+                          <div style={{ fontSize: '12px', lineHeight: '1.4' }}>
+                            <strong style={{ color: '#f1f5f9' }}>{hardwareInfo.gpu_name || 'NVIDIA GPU'} Detected</strong>
+                            <span style={{ color: 'var(--text-secondary)', display: 'block' }}>
+                              CUDA 12 runtime is missing. Set up official cuBLAS for faster processing.
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-brand-primary"
+                          style={{ padding: '6px 12px', fontSize: '11px', whiteSpace: 'nowrap' }}
+                          onClick={() => setShowCUDASetupModal(true)}
+                        >
+                          Set up GPU
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {/* Custom AI Directive */}
@@ -1651,6 +2188,20 @@ function App() {
                           ? 'Transferring media to project workspace'
                           : jobStatus?.message || 'Processing video pipeline'}
                       </span>
+                      {(jobStatus?.status === 'recovering' || jobStatus?.status === 'retrying' || (jobStatus?.attempt_count && jobStatus.attempt_count > 1)) && (
+                        <span style={{
+                          marginLeft: '8px',
+                          padding: '2px 8px',
+                          borderRadius: '10px',
+                          fontSize: '11px',
+                          fontWeight: 600,
+                          backgroundColor: 'rgba(234, 179, 8, 0.2)',
+                          color: '#eab308',
+                          border: '1px solid rgba(234, 179, 8, 0.4)',
+                        }}>
+                          Self-Healing (Attempt {jobStatus.attempt_count || 1})
+                        </span>
+                      )}
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -1834,18 +2385,84 @@ function App() {
                       >
                         Score: 90+
                       </button>
+                      <button
+                        type="button"
+                        className="btn-fetch-stream"
+                        style={{ marginLeft: '8px', padding: '6px 14px', fontSize: '12.5px' }}
+                        onClick={openTranscriptEditor}
+                        title="Search and edit transcript speech tokens & re-render captions"
+                      >
+                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>subtitles</span>
+                        <span>Edit Transcript & Captions</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn-export-package"
+                        style={{ marginLeft: '8px' }}
+                        onClick={handleDownloadExportPackage}
+                        disabled={exportPackageLoading}
+                        title="Download ZIP package containing all MP4 clips, SRT/VTT subtitles, thumbnails, transcript, and manifest"
+                      >
+                        {exportPackageLoading ? (
+                          <>
+                            <div className="spinner-subtle" />
+                            <span>Packaging ZIP...</span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>archive</span>
+                            <span>Download All Assets (ZIP)</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn-export-package"
+                        style={{ marginLeft: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                        onClick={() => {
+                          setReselectCount(jobStatus?.candidates?.length || 4);
+                          setShowReselectModal(true);
+                        }}
+                        disabled={reselectLoading}
+                        title="Re-analyze and select highlights with custom target count or updated instructions without re-transcribing"
+                      >
+                        {reselectLoading ? (
+                          <>
+                            <div className="spinner-subtle" />
+                            <span>Re-analyzing...</span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="material-symbols-outlined" style={{ fontSize: '16px', color: 'var(--accent-primary)' }}>auto_awesome</span>
+                            <span>Re-select Clips</span>
+                          </>
+                        )}
+                      </button>
                     </div>
                   </div>
+
+                  {exportPackageError && (
+                    <div className="trimmer-error-box" style={{ margin: '8px 0' }}>
+                      <span className="material-symbols-outlined">error</span>
+                      <span>{exportPackageError}</span>
+                    </div>
+                  )}
 
                   {/* Feature 4: Actual Frame Thumbnails Grid */}
                   <div className="clips-grid">
                     {filteredCandidates.map((cand, idx) => {
                       const score100 = Math.round(cand.score * 100);
-                      const tagLabel = idx === 0 ? 'VIRAL HOOK' : idx === 1 ? 'HIGH DENSITY' : 'KEY MOMENT';
-                      const heuristicIcon = idx === 0 ? '🔥' : idx === 1 ? '💡' : '📈';
+                      const tagLabel = cand.custom_title ? 'CUSTOMIZED' : idx === 0 ? 'TOP HIGHLIGHT' : idx === 1 ? 'STRONG CADENCE' : 'KEY MOMENT';
+                      const heuristicIcon = idx === 0 ? '⭐' : idx === 1 ? '💡' : '🎯';
                       const actualThumbnailUrl = activeJobId
                         ? getClipThumbnailUrl(activeJobId, cand.candidate_id, thumbnailVersion[cand.candidate_id])
                         : null;
+                      const displayTitle = cand.custom_title || cand.suggested_title || `Clip #${idx + 1}`;
+                      const hashtags = (cand.custom_hashtags && cand.custom_hashtags.length > 0)
+                        ? cand.custom_hashtags
+                        : (cand.suggested_hashtags || []);
 
                       return (
                         <div key={cand.candidate_id} className="clip-card-3d">
@@ -1864,7 +2481,7 @@ function App() {
 
                             {/* Top Badges */}
                             <div className="clip-preview-top-row">
-                              <div className="clip-score-badge">
+                              <div className="clip-score-badge" title="Heuristic Quality Score (0-100)">
                                 <span className="score-dot" />
                                 <span className="score-val">{score100}/100</span>
                                 <span className="score-tag-pill">{tagLabel}</span>
@@ -1901,6 +2518,155 @@ function App() {
                           {/* Card Content Body */}
                           <div className="clip-card-body">
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                              {/* Title & Platform header */}
+                              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px' }}>
+                                <h4 style={{ margin: 0, fontSize: '13px', fontWeight: '600', color: 'var(--text-primary)', lineHeight: 1.3 }}>
+                                  {displayTitle}
+                                </h4>
+                                {(cand.custom_target_platform || cand.target_platform) && (
+                                  <span
+                                    style={{
+                                      fontSize: '10px',
+                                      fontWeight: '600',
+                                      textTransform: 'uppercase',
+                                      padding: '2px 6px',
+                                      borderRadius: '4px',
+                                      background: 'rgba(255, 255, 255, 0.08)',
+                                      color: 'var(--text-secondary)',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {(cand.custom_target_platform || cand.target_platform).replace('_', ' ')}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Speech Boundary & Framing Quality Badges */}
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                                {cand.speech_boundary_quality === 'truncation_risk' ? (
+                                  <span
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      fontSize: '11px',
+                                      fontWeight: '600',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      backgroundColor: 'rgba(245, 158, 11, 0.15)',
+                                      color: '#f59e0b',
+                                      border: '1px solid rgba(245, 158, 11, 0.3)',
+                                    }}
+                                    title={cand.speech_boundary_warning || 'Potential speech cutoff near boundary'}
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>warning</span>
+                                    <span>{cand.speech_boundary_warning || 'Potential Abrupt Speech Cut'}</span>
+                                  </span>
+                                ) : cand.speech_boundary_quality === 'adjusted' ? (
+                                  <span
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      fontSize: '11px',
+                                      fontWeight: '500',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      backgroundColor: 'rgba(20, 184, 166, 0.12)',
+                                      color: '#14b8a6',
+                                      border: '1px solid rgba(20, 184, 166, 0.25)',
+                                    }}
+                                    title="Boundaries snapped to complete spoken words without chopping syllables"
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>content_cut</span>
+                                    <span>Snapped to Complete Word</span>
+                                  </span>
+                                ) : (
+                                  <span
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      fontSize: '11px',
+                                      fontWeight: '500',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      backgroundColor: 'rgba(34, 197, 94, 0.12)',
+                                      color: '#22c55e',
+                                      border: '1px solid rgba(34, 197, 94, 0.25)',
+                                    }}
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>check_circle</span>
+                                    <span>Clean Speech Boundary</span>
+                                  </span>
+                                )}
+
+                                {cand.smart_framing !== false && (
+                                  <span
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      fontSize: '11px',
+                                      fontWeight: '500',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      backgroundColor: 'rgba(99, 102, 241, 0.12)',
+                                      color: '#818cf8',
+                                      border: '1px solid rgba(99, 102, 241, 0.25)',
+                                    }}
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>center_focus_strong</span>
+                                    <span>Smart Subject Centered</span>
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Phase 5: Score Breakdown Metrics */}
+                              {cand.score_breakdown && (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                                  <span className="breakdown-tag" title="Opening hook & prompt strength">
+                                    Hook {Math.round(cand.score_breakdown.hook * 100)}%
+                                  </span>
+                                  <span className="breakdown-tag" title="Standalone context understandability">
+                                    Context {Math.round(cand.score_breakdown.context * 100)}%
+                                  </span>
+                                  <span className="breakdown-tag" title="Sentence & conclusion completion">
+                                    End {Math.round(cand.score_breakdown.conclusion * 100)}%
+                                  </span>
+                                  <span className="breakdown-tag" title="Speech cadence and density">
+                                    Cadence {Math.round(cand.score_breakdown.cadence * 100)}%
+                                  </span>
+                                </div>
+                              )}
+
+                              {/* Phase 5: Context Warnings */}
+                              {cand.context_warnings && cand.context_warnings.length > 0 && (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                                  {cand.context_warnings.map((cw, cIdx) => (
+                                    <span
+                                      key={cIdx}
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '3px',
+                                        fontSize: '10px',
+                                        fontWeight: '500',
+                                        padding: '2px 6px',
+                                        borderRadius: '4px',
+                                        backgroundColor: 'rgba(239, 68, 68, 0.12)',
+                                        color: '#f87171',
+                                        border: '1px solid rgba(239, 68, 68, 0.25)',
+                                      }}
+                                      title={cw}
+                                    >
+                                      <span className="material-symbols-outlined" style={{ fontSize: '11px' }}>warning</span>
+                                      <span>{cw}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
                               <div className="clip-heuristic-pill">
                                 <span className="heuristic-icon">{heuristicIcon}</span>
                                 <span>
@@ -1912,6 +2678,27 @@ function App() {
                               <p className="clip-transcript-snippet">
                                 "{cand.transcript_excerpt}"
                               </p>
+
+                              {/* Phase 5: Hashtag pills */}
+                              {hashtags.length > 0 && (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                                  {hashtags.slice(0, 4).map((tag, tIdx) => (
+                                    <span
+                                      key={tIdx}
+                                      style={{
+                                        fontSize: '10px',
+                                        fontWeight: '500',
+                                        color: 'var(--accent-primary)',
+                                        background: 'rgba(99, 102, 241, 0.08)',
+                                        padding: '1px 6px',
+                                        borderRadius: '4px',
+                                      }}
+                                    >
+                                      {tag.startsWith('#') ? tag : `#${tag}`}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
 
                             <div className="clip-actions-row" style={{ flexWrap: 'wrap' }}>
@@ -1923,6 +2710,28 @@ function App() {
                               >
                                 <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>visibility</span>
                                 <span>Preview</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                className="btn-clip-preview"
+                                onClick={() => handleOpenInEditor(cand)}
+                                disabled={openingInEditor}
+                                title="Open clip in built-in multitrack video editor"
+                              >
+                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>movie_edit</span>
+                                <span>{openingInEditor ? 'Opening...' : 'Open in Editor'}</span>
+                              </button>
+
+
+                              <button
+                                type="button"
+                                className="btn-clip-preview"
+                                onClick={openTranscriptEditor}
+                                title="Edit transcript text or words for captions"
+                              >
+                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>subtitles</span>
+                                <span>Edit Captions</span>
                               </button>
 
                               <button
@@ -1970,8 +2779,32 @@ function App() {
             </div>
           )}
 
+          {/* TAB: BUILT-IN VIDEO EDITOR (Phase 11) */}
+          {activeTab === 'editor' && (
+            <div className="tab-view active editor-tab-fullview" key="tab-editor">
+              <VideoEditor
+                initialProjectId={editorProjectId}
+                onExitEditor={() => setActiveTab('new')}
+                jobs={
+                  activeJobId && candidatesData
+                    ? [
+                        {
+                          job_id: activeJobId,
+                          original_filename: jobStatus?.original_filename,
+                          candidate_summary: {
+                            candidates: candidatesData.candidates || [],
+                          },
+                        },
+                      ]
+                    : []
+                }
+              />
+            </div>
+          )}
+
           {/* TAB 2: MY PROJECTS (Feature 5 & 8) */}
           {activeTab === 'projects' && (
+
             <div className="tab-view active" key="tab-projects">
               <div className="clips-workspace-header">
                 <div className="clips-title-group">
@@ -2181,6 +3014,38 @@ function App() {
                   </div>
                 </div>
 
+                {/* GPU Acceleration & CUDA Dependencies */}
+                <div className="settings-card-tactile">
+                  <h3 className="settings-card-title">⚡ GPU Acceleration & CUDA 12</h3>
+                  <div className="settings-row">
+                    <span>NVIDIA GPU:</span>
+                    <span className={`settings-value ${hardwareInfo?.gpu_detected ? 'pass' : 'warn'}`}>
+                      {hardwareInfo?.gpu_name || (hardwareInfo?.gpu_detected ? 'Detected' : 'None Detected')}
+                    </span>
+                  </div>
+                  <div className="settings-row">
+                    <span>Runtime Status:</span>
+                    <span className={`settings-value ${hardwareInfo?.cuda_available ? 'pass' : 'fail'}`}>
+                      {hardwareInfo?.cuda_available ? 'Installed & Loadable' : 'Missing cuBLAS 12'}
+                    </span>
+                  </div>
+                  <div className="settings-row">
+                    <span>Persistent Path:</span>
+                    <span className="settings-value" style={{ fontFamily: 'var(--font-mono)' }}>data/bin/cuda/</span>
+                  </div>
+                  <div className="settings-row" style={{ marginTop: '6px' }}>
+                    <span>Action:</span>
+                    <button
+                      type="button"
+                      className="btn-file-subtle"
+                      style={{ padding: '3px 10px', fontSize: '11px', color: '#38bdf8' }}
+                      onClick={() => setShowCUDASetupModal(true)}
+                    >
+                      {hardwareInfo?.cuda_available ? '⚙️ Manage Runtime' : '⚡ Set up GPU Acceleration'}
+                    </button>
+                  </div>
+                </div>
+
                 {/* Video Processing */}
                 <div className="settings-card-tactile">
                   <h3 className="settings-card-title">🎞️ Video Processing</h3>
@@ -2215,17 +3080,121 @@ function App() {
                   </div>
                   <div className="settings-row">
                     <span>Downloads Folder:</span>
-                    <span className="settings-value">Videos\Clipper AI\Downloaded videos\</span>
+                    <span className="settings-value">Videos\Ezy-Clipper\Downloaded videos\</span>
                   </div>
                   <div className="settings-row">
                     <span>Projects Folder:</span>
-                    <span className="settings-value">Videos\Clipper AI\Projects\</span>
+                    <span className="settings-value">Videos\Ezy-Clipper\Projects\</span>
                   </div>
                   <div className="settings-row">
                     <span>Cloud Egress:</span>
                     <span className="settings-value pass">0 bytes (100% Local)</span>
                   </div>
                 </div>
+              </div>
+
+              {/* Phase 4: Storage Optimization & Maintenance */}
+              <div className="storage-card" style={{ marginTop: '20px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '20px' }}>
+                      cleaning_services
+                    </span>
+                    <h3 style={{ margin: 0, fontSize: '14px', fontWeight: 600 }}>Storage Utilization & Safe Maintenance</h3>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-file-subtle"
+                    onClick={loadStorageStats}
+                    disabled={storageLoading}
+                  >
+                    {storageLoading ? 'Refreshing...' : '🔄 Refresh Usage'}
+                  </button>
+                </div>
+
+                {storageStats ? (
+                  <>
+                    <div className="storage-metrics-grid">
+                      <div className="storage-metric-tile">
+                        <span className="label">Total App Storage</span>
+                        <span className="value">{formatBytes(storageStats.total_used_bytes)}</span>
+                      </div>
+                      <div className="storage-metric-tile">
+                        <span className="label">Volume Free</span>
+                        <span className="value" style={{ color: '#10b981' }}>{formatBytes(storageStats.volume?.free_bytes)}</span>
+                      </div>
+                      <div className="storage-metric-tile">
+                        <span className="label">Job Workspaces</span>
+                        <span className="value">{formatBytes(storageStats.breakdown?.jobs_bytes)}</span>
+                      </div>
+                      <div className="storage-metric-tile">
+                        <span className="label">Saved Projects</span>
+                        <span className="value">{formatBytes(storageStats.breakdown?.projects_bytes)}</span>
+                      </div>
+                      <div className="storage-metric-tile">
+                        <span className="label">Whisper Models</span>
+                        <span className="value">{formatBytes(storageStats.breakdown?.models_bytes)}</span>
+                      </div>
+                      <div className="storage-metric-tile">
+                        <span className="label">Temporary Files</span>
+                        <span className="value" style={{ color: storageStats.breakdown?.temp_artifacts_bytes > 0 ? '#f59e0b' : 'inherit' }}>
+                          {formatBytes(storageStats.breakdown?.temp_artifacts_bytes)} ({storageStats.counts?.temp_files || 0} files)
+                        </span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginTop: '4px' }}>
+                      <button
+                        type="button"
+                        className="btn-clean-storage"
+                        onClick={() => handleStorageCleanupAction(true)}
+                        disabled={storageLoading}
+                        title="Calculate temporary files to delete without modifying disk"
+                      >
+                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>search</span>
+                        <span>Inspect Storage (Dry Run)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn-clean-storage"
+                        style={{ borderColor: 'var(--color-error)' }}
+                        onClick={() => setShowCleanupConfirmModal(true)}
+                        disabled={storageLoading}
+                        title="Safely remove temporary rendering artifacts (.tmp, .part, temp renders)"
+                      >
+                        <span className="material-symbols-outlined" style={{ fontSize: '16px', color: 'var(--color-error)' }}>delete_sweep</span>
+                        <span>Clean Temporary Files</span>
+                      </button>
+                    </div>
+
+                    {storageActionMsg && (
+                      <div className="trimmer-success-box" style={{ marginTop: '4px' }}>
+                        <span className="material-symbols-outlined">check_circle</span>
+                        <span>{storageActionMsg}</span>
+                      </div>
+                    )}
+
+                    {storageActionError && (
+                      <div className="trimmer-error-box" style={{ marginTop: '4px' }}>
+                        <span className="material-symbols-outlined">error</span>
+                        <span>{storageActionError}</span>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <button
+                      type="button"
+                      className="btn-fetch-stream"
+                      onClick={loadStorageStats}
+                      disabled={storageLoading}
+                    >
+                      {storageLoading ? 'Scanning disk storage...' : '📊 Load Storage Breakdown'}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div style={{ display: 'flex', gap: '12px', marginTop: '20px' }}>
@@ -2264,7 +3233,7 @@ function App() {
           role="dialog"
           aria-modal="true"
           onClick={(e) => {
-            if (e.target === e.currentTarget) handleClosePreview();
+            if (e.target === e.currentTarget) handleRequestClosePreview();
           }}
         >
           <div className="preview-modal-dialog-tactile">
@@ -2276,7 +3245,7 @@ function App() {
                 <div className="modal-title-group">
                   <h3>Clip Inspector — {previewModalClip.candidate_id}</h3>
                   <span className="modal-subtitle-mono">
-                    {formatTimeOnly(previewModalClip.start_seconds)} – {formatTimeOnly(previewModalClip.end_seconds)} • {Math.round(previewModalClip.score * 100)} Viral Score
+                    {formatTimeOnly(previewModalClip.start_seconds)} – {formatTimeOnly(previewModalClip.end_seconds)} • {Math.round(previewModalClip.score * 100)} Quality Score (Heuristic)
                   </span>
                 </div>
               </div>
@@ -2298,7 +3267,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-modal-close"
-                  onClick={handleClosePreview}
+                  onClick={handleRequestClosePreview}
                   aria-label="Close Preview"
                 >
                   <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>close</span>
@@ -2335,6 +3304,7 @@ function App() {
                   )}
 
                   <video
+                    ref={previewVideoRef}
                     key={`${activeJobId}_${previewModalClip.candidate_id}_${modalRatio}_${selectedCaptionStyle}`}
                     className="modal-native-video"
                     controls
@@ -2360,6 +3330,70 @@ function App() {
               {/* Right Details Column */}
               <div className="modal-inspector-column">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  {/* Phase 5: Quality Score & Transparent Heuristics */}
+                  <div className="inspector-card" style={{ padding: '12px', background: 'var(--bg-secondary)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '18px' }}>analytics</span>
+                        <strong style={{ fontSize: '13px' }}>AI Quality Scoring & Signals</strong>
+                      </div>
+                      <span style={{ fontSize: '12px', fontWeight: '700', color: 'var(--accent-primary)' }}>
+                        {Math.round(previewModalClip.score * 100)} / 100
+                      </span>
+                    </div>
+
+                    {previewModalClip.score_breakdown && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '6px', fontSize: '11px', marginBottom: '8px' }}>
+                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
+                          <span style={{ color: 'var(--text-secondary)' }}>Hook strength: </span>
+                          <strong>{Math.round(previewModalClip.score_breakdown.hook * 100)}%</strong>
+                        </div>
+                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
+                          <span style={{ color: 'var(--text-secondary)' }}>Context: </span>
+                          <strong>{Math.round(previewModalClip.score_breakdown.context * 100)}%</strong>
+                        </div>
+                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
+                          <span style={{ color: 'var(--text-secondary)' }}>Conclusion: </span>
+                          <strong>{Math.round(previewModalClip.score_breakdown.conclusion * 100)}%</strong>
+                        </div>
+                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
+                          <span style={{ color: 'var(--text-secondary)' }}>Cadence: </span>
+                          <strong>{Math.round(previewModalClip.score_breakdown.cadence * 100)}%</strong>
+                        </div>
+                      </div>
+                    )}
+
+                    {previewModalClip.reasons && previewModalClip.reasons.length > 0 && (
+                      <p style={{ margin: '0 0 6px 0', fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                        {previewModalClip.reasons.map(r => r.detail).join(' ')}
+                      </p>
+                    )}
+
+                    {previewModalClip.context_warnings && previewModalClip.context_warnings.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' }}>
+                        {previewModalClip.context_warnings.map((cw, idx) => (
+                          <div
+                            key={idx}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              fontSize: '11px',
+                              color: '#f87171',
+                              background: 'rgba(239, 68, 68, 0.08)',
+                              padding: '3px 8px',
+                              borderRadius: '4px',
+                              border: '1px solid rgba(239, 68, 68, 0.2)'
+                            }}
+                          >
+                            <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>warning</span>
+                            <span>{cw}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   <div className="inspector-caption-header">
                     <div className="inspector-caption-title">
                       <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '18px' }}>
@@ -2379,6 +3413,125 @@ function App() {
                       <span className="word-token-conf">100% conf</span>
                     </div>
                   </div>
+
+                  {/* Phase 5: Creator Export Metadata Editor */}
+                  <div className="inspector-card" style={{ padding: '12px', background: 'var(--bg-secondary)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '18px' }}>campaign</span>
+                        <strong style={{ fontSize: '13px' }}>Creator Metadata & Distribution</strong>
+                      </div>
+                      <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>ZIP Export Manifest</span>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                          Clip Title:
+                        </label>
+                        <input
+                          type="text"
+                          value={metaEditTitle}
+                          onChange={(e) => {
+                            setMetaEditTitle(e.target.value);
+                            setIsMetaDirty(true);
+                          }}
+                          placeholder={previewModalClip.suggested_title || 'Enter clip title'}
+                          style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                        />
+                      </div>
+
+                      <div>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                          Description / Hook Summary:
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={metaEditDescription}
+                          onChange={(e) => {
+                            setMetaEditDescription(e.target.value);
+                            setIsMetaDirty(true);
+                          }}
+                          placeholder={previewModalClip.suggested_description || 'Enter short description'}
+                          style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)', resize: 'vertical' }}
+                        />
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '8px' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                            Hashtags:
+                          </label>
+                          <input
+                            type="text"
+                            value={metaEditHashtags}
+                            onChange={(e) => {
+                              setMetaEditHashtags(e.target.value);
+                              setIsMetaDirty(true);
+                            }}
+                            placeholder="#podcast, #highlights"
+                            style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                            Platform:
+                          </label>
+                          <select
+                            value={metaEditPlatform}
+                            onChange={(e) => {
+                              setMetaEditPlatform(e.target.value);
+                              setIsMetaDirty(true);
+                            }}
+                            style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                          >
+                            <option value="youtube_shorts">YouTube Shorts</option>
+                            <option value="tiktok">TikTok</option>
+                            <option value="instagram_reels">Instagram Reels</option>
+                            <option value="linkedin">LinkedIn</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {metaSaveSuccess && (
+                        <div style={{ fontSize: '11px', color: '#22c55e', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>check_circle</span>
+                          <span>Metadata saved to manifest!</span>
+                        </div>
+                      )}
+
+                      {metaSaveError && (
+                        <div style={{ fontSize: '11px', color: '#ef4444', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>error</span>
+                          <span>{metaSaveError}</span>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn-fetch-stream"
+                        style={{ alignSelf: 'flex-start', marginTop: '2px' }}
+                        onClick={handleSaveCreatorMetadata}
+                        disabled={metaSaving}
+                      >
+                        {metaSaving ? 'Saving...' : '💾 Save Creator Metadata'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Phase 4: Integrated Timeline Trimmer */}
+                  <TimelineTrimmer
+                    key={previewModalClip.candidate_id}
+                    clip={previewModalClip}
+                    sourceDuration={jobStatus?.metadata?.duration_seconds || 60}
+                    videoRef={previewVideoRef}
+                    segments={transcriptData?.segments || []}
+                    onSaveTrim={handleSaveTrim}
+                    isRendering={trimRenderLoading}
+                    renderError={trimRenderError}
+                    renderSuccess={trimRenderSuccess}
+                  />
                 </div>
 
                 <footer className="modal-footer-tactile">
@@ -2391,10 +3544,21 @@ function App() {
                     <button
                       type="button"
                       className="btn-modal-cancel"
-                      onClick={handleClosePreview}
+                      onClick={handleRequestClosePreview}
                     >
                       Close
                     </button>
+                    <button
+                      type="button"
+                      className="btn-modal-editor"
+                      onClick={() => handleOpenInEditor(previewModalClip)}
+                      disabled={openingInEditor}
+                      title="Open in Multitrack Video Editor"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>movie_edit</span>
+                      <span>{openingInEditor ? 'Opening...' : 'Open in Editor'}</span>
+                    </button>
+
                     <a
                       href={getClipDownloadUrl(
                         activeJobId,
@@ -2443,6 +3607,72 @@ function App() {
                 onClick={handleConfirmCancel}
               >
                 Yes, Cancel Job
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 5: Re-select Highlights Modal */}
+      {showReselectModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom" style={{ maxWidth: '440px' }}>
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>auto_awesome</span>
+              <span>Re-select AI Highlights</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5, marginBottom: '14px' }}>
+              Re-run candidate quality scoring and context-aware selection without re-transcribing the video.
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '16px' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px' }}>
+                  Target Clip Count (1–12):
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={reselectCount}
+                  onChange={(e) => setReselectCount(Math.max(1, Math.min(12, parseInt(e.target.value, 10) || 1)))}
+                  style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px' }}>
+                  Prompt / Instructions (optional):
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. key takeaways, humor, technical explanations"
+                  value={promptInstruction}
+                  onChange={(e) => setPromptInstruction(e.target.value)}
+                  style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
+                />
+              </div>
+            </div>
+            {reselectError && (
+              <div className="trimmer-error-box" style={{ marginBottom: '12px' }}>
+                <span className="material-symbols-outlined">error</span>
+                <span>{reselectError}</span>
+              </div>
+            )}
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowReselectModal(false)}
+                disabled={reselectLoading}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-export-package"
+                onClick={handleReselectCandidates}
+                disabled={reselectLoading}
+              >
+                {reselectLoading ? 'Analyzing...' : 'Re-select Highlights'}
               </button>
             </div>
           </div>
@@ -2704,6 +3934,249 @@ function App() {
         </div>
       )}
 
+      {/* Phase 6: About & System Diagnostics Modal */}
+      {showAboutModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom modal-about-card">
+            <header className="about-header-banner">
+              <img src={STITCH_LOGO_URL} alt="Ezy-Clipper" className="about-logo-img" />
+              <div className="about-title-block">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <h3>Ezy-Clipper</h3>
+                  <span className="about-version-tag">v0.2.0-mvp</span>
+                </div>
+                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: 0 }}>
+                  High-Performance Local-First Video Clipping & Repurposing Engine
+                </p>
+              </div>
+            </header>
+
+            <div>
+              <h4 style={{ fontSize: '13px', textTransform: 'uppercase', color: 'var(--text-muted)', letterSpacing: '0.5px', marginBottom: '8px' }}>
+                System Architecture & Diagnostics
+              </h4>
+              <div className="diagnostics-grid">
+                <div className="diag-item-row">
+                  <span className="diag-label">
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>api</span>
+                    Backend API
+                  </span>
+                  <span className={`diag-value ${healthStatus?.status === 'ok' ? 'ok' : 'err'}`}>
+                    {healthStatus?.status === 'ok' ? `Online (FastAPI v${healthStatus.version})` : 'Offline / Degraded'}
+                  </span>
+                </div>
+
+                <div className="diag-item-row">
+                  <span className="diag-label">
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>graphic_eq</span>
+                    Whisper Transcription Engine
+                  </span>
+                  <span className={`diag-value ${healthStatus?.model_cached ? 'ok' : 'warn'}`}>
+                    {healthStatus?.transcription_model || 'faster-whisper-small'} • {healthStatus?.model_cached ? 'Model Cached (Offline Ready)' : 'Pending Download (~480 MB)'}
+                  </span>
+                </div>
+
+                <div className="diag-item-row">
+                  <span className="diag-label">
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>memory</span>
+                    Compute & Acceleration
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className={`diag-value ${hardwareInfo?.cuda_available ? 'ok' : 'ok'}`}>
+                      {hardwareInfo?.active_device?.toUpperCase() || 'CPU'} ({hardwareInfo?.active_compute_type || 'int8'})
+                    </span>
+                    {hardwareInfo?.gpu_detected && !hardwareInfo?.cuda_available && (
+                      <button
+                        type="button"
+                        className="btn-file-subtle"
+                        style={{ padding: '2px 8px', fontSize: '11px', color: '#38bdf8' }}
+                        onClick={() => {
+                          setShowAboutModal(false);
+                          setShowCUDASetupModal(true);
+                        }}
+                      >
+                        ⚡ Set up GPU
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="diag-item-row">
+                  <span className="diag-label">
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>videocam</span>
+                    FFmpeg / FFprobe Media Binaries
+                  </span>
+                  <span className={`diag-value ${healthStatus?.ffmpeg_available && healthStatus?.ffprobe_available ? 'ok' : 'err'}`}>
+                    {healthStatus?.ffmpeg_available && healthStatus?.ffprobe_available ? 'Detected in PATH' : 'Missing Prerequisite'}
+                  </span>
+                </div>
+
+                <div className="diag-item-row">
+                  <span className="diag-label">
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>hard_drive</span>
+                    Storage & Disk Capacity
+                  </span>
+                  <span className={`diag-value ${healthStatus?.storage_writable ? 'ok' : 'err'}`}>
+                    {healthStatus?.storage_writable ? `Writable (${formatBytes(storageStats?.disk_free_bytes || 0)} free on drive)` : 'Read-Only / Inaccessible'}
+                  </span>
+                </div>
+
+                {hardwareInfo?.details && (
+                  <div style={{ padding: '8px 12px', background: 'var(--surface-lowest)', borderRadius: 'var(--radius-sm)', fontSize: '12px', color: 'var(--text-secondary)', border: '1px solid var(--border-rim)' }}>
+                    <strong>Hardware Detail:</strong> {hardwareInfo.details}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="privacy-banner">
+              <span className="material-symbols-outlined" style={{ fontSize: '20px', color: '#10b981' }}>verified_user</span>
+              <div>
+                <strong>Local-First Privacy Guarantee:</strong>
+                <p style={{ margin: '2px 0 0', fontSize: '12px' }}>
+                  All video processing, speech transcription, candidate scoring, and video rendering execute 100% locally on your machine.
+                  No video or transcript data is ever uploaded to external cloud APIs or remote GPU services.
+                </p>
+              </div>
+            </div>
+
+            <div className="modal-btn-row" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowAboutModal(false)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GPU Acceleration & CUDA Dependency Setup Modal */}
+      <CUDASetupModal
+        isOpen={showCUDASetupModal}
+        onClose={() => setShowCUDASetupModal(false)}
+        hardwareInfo={hardwareInfo}
+        onSetupSuccess={() => {
+          refreshHardware();
+        }}
+        onActivateGPU={(pref) => {
+          setHardwarePreference(pref || 'gpu');
+          refreshHardware();
+        }}
+      />
+
+      {/* Phase 6: Confirm Storage Cleanup Modal */}
+      {showCleanupConfirmModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom">
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: '#f59e0b' }}>cleaning_services</span>
+              <span>Confirm Temporary Storage Cleanup</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              This action will delete temporary intermediate render workspaces, partial audio extractions, and cached artifacts.
+              <strong> Completed clips, saved projects, and original source videos will NOT be modified or deleted.</strong>
+            </p>
+            {storageStats?.breakdown?.temp_artifacts_bytes > 0 && (
+              <p style={{ fontSize: '12px', color: 'var(--text-primary)', margin: 0 }}>
+                Estimated reclaimable space: <strong>{formatBytes(storageStats.breakdown.temp_artifacts_bytes)}</strong>
+              </p>
+            )}
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowCleanupConfirmModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-cancel-job"
+                onClick={() => {
+                  setShowCleanupConfirmModal(false);
+                  handleStorageCleanupAction(false);
+                }}
+              >
+                Proceed with Cleanup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 6: Confirm Discard Transcript Edits Modal */}
+      {showUnsavedTranscriptModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom">
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: '#f59e0b' }}>warning</span>
+              <span>Discard Unsaved Transcript Edits?</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              You have modified words or segments in the transcript editor without saving. Closing now will discard all unsaved edits.
+            </p>
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowUnsavedTranscriptModal(false)}
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                className="btn-cancel-job"
+                onClick={() => {
+                  setIsTranscriptDirty(false);
+                  setShowUnsavedTranscriptModal(false);
+                  setShowTranscriptModal(false);
+                }}
+              >
+                Discard & Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 6: Confirm Discard Clip Creator Metadata Modal */}
+      {showUnsavedMetaModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="modal-card-custom">
+            <h3 className="modal-card-title">
+              <span className="material-symbols-outlined" style={{ color: '#f59e0b' }}>warning</span>
+              <span>Discard Unsaved Creator Metadata?</span>
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              You have edited the title, description, or tags for this clip without saving to the manifest. Do you want to discard your changes?
+            </p>
+            <div className="modal-btn-row">
+              <button
+                type="button"
+                className="btn-file-subtle"
+                onClick={() => setShowUnsavedMetaModal(false)}
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                className="btn-cancel-job"
+                onClick={() => {
+                  setIsMetaDirty(false);
+                  setShowUnsavedMetaModal(false);
+                  handleClosePreview();
+                }}
+              >
+                Discard & Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 6. Custom Thumbnail Editor Modal (Feature B) */}
       {thumbnailModalClip && (
         <div
@@ -2925,6 +4398,197 @@ function App() {
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 2: Transcript and Caption Editor Modal */}
+      {showTranscriptModal && (
+        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
+          <div className="transcript-modal-card">
+            <header className="transcript-editor-header">
+              <div className="transcript-title-group">
+                <h3>
+                  <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>subtitles</span>
+                  <span>Transcript & Caption Editor</span>
+                </h3>
+                <span className="transcript-version-pill">Version {transcriptData?.version || 1}</span>
+                {isTranscriptDirty && (
+                  <span className="transcript-dirty-pill">● Unsaved edits</span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn-modal-close"
+                onClick={handleRequestCloseTranscriptModal}
+                title="Close editor"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </header>
+
+            <div className="transcript-editor-toolbar">
+              <div className="transcript-search-wrapper">
+                <span className="material-symbols-outlined transcript-search-icon">search</span>
+                <input
+                  type="text"
+                  className="transcript-search-input"
+                  placeholder="Search spoken words or timestamps..."
+                  value={transcriptSearch}
+                  onChange={(e) => setTranscriptSearch(e.target.value)}
+                />
+              </div>
+
+              <div className="transcript-toolbar-actions">
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  Preset:
+                  <select
+                    className="transcript-preset-select"
+                    value={selectedCaptionStyle.toLowerCase()}
+                    onChange={(e) => setSelectedCaptionStyle(e.target.value)}
+                  >
+                    {CAPTION_STYLES.map((st) => (
+                      <option key={st} value={st.toLowerCase()}>{st}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <button
+                  type="button"
+                  className="btn-save-transcript"
+                  onClick={handleSaveTranscript}
+                  disabled={!isTranscriptDirty || transcriptSaveLoading}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
+                    {transcriptSaveLoading ? 'sync' : 'save'}
+                  </span>
+                  <span>{transcriptSaveLoading ? 'Saving...' : 'Save Transcript'}</span>
+                </button>
+              </div>
+            </div>
+
+            {transcriptSaveSuccess && (
+              <div style={{ margin: '12px 24px 0', padding: '8px 14px', background: 'rgba(34, 197, 94, 0.15)', color: '#4ADE80', borderRadius: '6px', fontSize: '12px', border: '1px solid rgba(34, 197, 94, 0.3)' }}>
+                ✓ {transcriptSaveSuccess}
+              </div>
+            )}
+
+            {transcriptSaveError && (
+              <div style={{ margin: '12px 24px 0', padding: '8px 14px', background: 'rgba(239, 68, 68, 0.15)', color: '#F87171', borderRadius: '6px', fontSize: '12px', border: '1px solid rgba(239, 68, 68, 0.3)' }}>
+                ⚠️ {transcriptSaveError}
+              </div>
+            )}
+
+            {rerenderSuccess && (
+              <div style={{ margin: '12px 24px 0', padding: '8px 14px', background: 'rgba(59, 130, 246, 0.15)', color: '#60A5FA', borderRadius: '6px', fontSize: '12px', border: '1px solid rgba(59, 130, 246, 0.3)' }}>
+                ✓ {rerenderSuccess}
+              </div>
+            )}
+
+            {rerenderError && (
+              <div style={{ margin: '12px 24px 0', padding: '8px 14px', background: 'rgba(239, 68, 68, 0.15)', color: '#F87171', borderRadius: '6px', fontSize: '12px', border: '1px solid rgba(239, 68, 68, 0.3)' }}>
+                ⚠️ {rerenderError}
+              </div>
+            )}
+
+            <div className="transcript-segments-scroll">
+              {editedSegments.length === 0 ? (
+                <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '14px' }}>
+                  No transcript segments found for this job.
+                </div>
+              ) : (
+                editedSegments
+                  .map((seg, origIdx) => ({ seg, origIdx }))
+                  .filter(({ seg }) => {
+                    if (!transcriptSearch.trim()) return true;
+                    return seg.text.toLowerCase().includes(transcriptSearch.toLowerCase());
+                  })
+                  .map(({ seg, origIdx }) => (
+                    <div
+                      key={seg.id ?? origIdx}
+                      className={`transcript-segment-card ${
+                        transcriptSearch && seg.text.toLowerCase().includes(transcriptSearch.toLowerCase()) ? 'highlighted' : ''
+                      }`}
+                    >
+                      <div className="transcript-segment-header">
+                        <span className="transcript-timestamp-btn" title="Segment playback time range">
+                          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>schedule</span>
+                          <span>{formatTimeOnly(seg.start)} – {formatTimeOnly(seg.end)}</span>
+                        </span>
+                        <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                          Segment #{origIdx + 1} • {seg.words ? `${seg.words.length} words` : 'Segment level'}
+                        </span>
+                      </div>
+
+                      <textarea
+                        className="transcript-segment-textarea"
+                        value={seg.text}
+                        onChange={(e) => handleSegmentTextChange(origIdx, e.target.value)}
+                        placeholder="Speech phrase text..."
+                        rows={2}
+                      />
+
+                      {seg.words && seg.words.length > 0 && (
+                        <div className="transcript-words-accordion">
+                          {seg.words.map((w, wIdx) => (
+                            <span key={wIdx} className="transcript-word-chip" title={`${w.start}s – ${w.end}s`}>
+                              <input
+                                type="text"
+                                className="transcript-word-input"
+                                value={w.word}
+                                onChange={(e) => handleWordTextChange(origIdx, wIdx, e.target.value)}
+                              />
+                              <span className="transcript-word-time">{w.start.toFixed(1)}s</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))
+              )}
+            </div>
+
+            <footer className="transcript-editor-footer">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Re-render Clip:</span>
+                {(candidatesData?.candidates || []).map((cand) => (
+                  <button
+                    key={cand.candidate_id}
+                    type="button"
+                    className="btn-rerender-clip"
+                    onClick={() => handleRerenderClipAction(cand.candidate_id)}
+                    disabled={Boolean(rerenderLoading) || isTranscriptDirty}
+                    title={isTranscriptDirty ? "Save transcript before re-rendering clip" : `Re-render clip ${cand.candidate_id} with current transcript & captions`}
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>
+                      {rerenderLoading === cand.candidate_id ? 'sync' : 'movie'}
+                    </span>
+                    <span>{rerenderLoading === cand.candidate_id ? 'Rendering...' : `${cand.candidate_id} (${cand.duration_seconds.toFixed(0)}s)`}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="btn-file-subtle"
+                  onClick={handleRequestCloseTranscriptModal}
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  className="btn-save-transcript"
+                  onClick={handleSaveTranscript}
+                  disabled={!isTranscriptDirty || transcriptSaveLoading}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
+                    {transcriptSaveLoading ? 'sync' : 'save'}
+                  </span>
+                  <span>{transcriptSaveLoading ? 'Saving...' : 'Save Changes'}</span>
+                </button>
+              </div>
+            </footer>
           </div>
         </div>
       )}

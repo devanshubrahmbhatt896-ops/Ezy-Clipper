@@ -180,7 +180,26 @@ def test_failure_handling_and_recovery(test_data_dir: Path):
     recovered_job = get_job(interrupted_job_id)
     assert recovered_job["status"] == "failed"
     assert recovered_job["error_code"] == "SERVER_INTERRUPTED"
-    print("  -> Orphaned job safely recovered to failed with SERVER_INTERRUPTED upon server restart")
+
+    # Also verify rendering status is cleanly recovered
+    render_job_id = "job_interrupted_render"
+    create_job(
+        job_id=render_job_id,
+        original_filename="test_render.mp4",
+        safe_filename="test_render.mp4",
+        source_path=Path("test_render.mp4"),
+        file_size_bytes=1000,
+        durations=[30],
+        aspect_ratio="9:16",
+        caption_style="clean",
+        status="rendering",
+        stage="Rendering vertical MP4",
+    )
+    recover_interrupted_jobs()
+    recovered_render = get_job(render_job_id)
+    assert recovered_render["status"] == "failed"
+    assert recovered_render["error_code"] == "SERVER_INTERRUPTED"
+    print("  -> Orphaned transcribing and rendering jobs safely recovered to failed with SERVER_INTERRUPTED upon server restart")
 
     # 3. Corrupted or missing cache re-rendering
     # Setup valid job with fixture

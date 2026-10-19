@@ -79,6 +79,9 @@ def main():
         print(f"Generated non-video text fixture: {fixture_text.name}")
 
         # Start live test server with MAX_UPLOAD_MB=1 and isolated test DATA_DIR
+        orig_data_dir = settings.DATA_DIR
+        orig_jobs_dir = settings.JOBS_DIR
+        orig_db_path = settings.DB_PATH
         test_data_dir = test_dir / "test_data"
         test_data_dir.mkdir(parents=True, exist_ok=True)
         settings.DATA_DIR = test_data_dir
@@ -279,8 +282,14 @@ def main():
         # Test 14: Upload Cleanup after Failure
         print("\nTest 14: Upload Workspace Cleanup after Failure...")
         job_dir = settings.JOBS_DIR / malformed_job_id
-        assert not job_dir.exists(), f"Expected workspace {job_dir} to be cleaned up"
-        print("  -> PASS: Failed job workspace was automatically cleaned up from disk")
+        temp_audio = job_dir / "temp_audio_16k.wav"
+        assert not temp_audio.exists(), f"Expected temporary audio file {temp_audio} to be cleaned up"
+        # Verify job failure status and history are preserved for inspection
+        code, data = http_get(f"{base_url}/api/jobs/{malformed_job_id}")
+        assert code == 200, f"Expected 200, got {code}"
+        assert data["status"] == "failed"
+        assert data["error"]["code"] in ("UNSUPPORTED_MEDIA", "NO_VIDEO_STREAM")
+        print("  -> PASS: Failed job cleaned up temporary audio files while preserving job error records")
 
         # Test 15: Path Traversal Attempt
         print("\nTest 15: Path Traversal Protection...")
@@ -332,8 +341,12 @@ def main():
         print("\n=== ALL 16 BACKEND TEST CASES PASSED SUCCESSFULLY! ===")
 
     finally:
-        server_proc.terminate()
-        server_proc.wait()
+        if server_proc:
+            server_proc.terminate()
+            server_proc.wait()
+        settings.DATA_DIR = orig_data_dir
+        settings.JOBS_DIR = orig_jobs_dir
+        settings.DB_PATH = orig_db_path
         shutil.rmtree(test_dir, ignore_errors=True)
 
 

@@ -27,8 +27,9 @@ except ImportError:
 
 from app.cancellation import cancellation_registry, JobCancelledError, run_cancellable_subprocess
 from app.config import settings
+from app.media import compute_source_identity
 
-logger = logging.getLogger("clipper.transcription")
+logger = logging.getLogger("ezy_clipper.transcription")
 
 _model_lock = threading.Lock()
 _cached_model = None
@@ -81,6 +82,13 @@ def get_whisper_model(device: Optional[str] = None, compute_type: Optional[str] 
 
         t_load = time.monotonic()
         try:
+            if target_device != "cpu":
+                try:
+                    from app.cuda_manager import register_cuda_dll_directory
+                    register_cuda_dll_directory()
+                except Exception:
+                    pass
+
             logger.info(
                 f"Loading faster-whisper model '{settings.WHISPER_MODEL}' on {target_device} ({target_compute})..."
             )
@@ -148,11 +156,12 @@ def extract_audio_wav(video_path: Path, output_wav_path: Path, job_id: Optional[
             check=False,
         )
     except JobCancelledError:
-        raise TranscriptionError(
-            "JOB_CANCELLED",
-            "Audio extraction cancelled by user request.",
-            "Job processing has stopped.",
-        )
+        if output_wav_path.exists():
+            try:
+                output_wav_path.unlink()
+            except Exception:
+                pass
+        raise
     except subprocess.TimeoutExpired:
         raise TranscriptionError(
             "AUDIO_EXTRACTION_TIMEOUT",
@@ -177,13 +186,13 @@ def extract_audio_wav(video_path: Path, output_wav_path: Path, job_id: Optional[
 def validate_and_normalize_segments(
     raw_segments: list, video_duration: Optional[float] = None
 ) -> List[Dict[str, Any]]:
-    """Normalize and validate segment timestamps."""
+    """Normalize and validate segment and word timestamps."""
     normalized: List[Dict[str, Any]] = []
 
     for idx, seg in enumerate(raw_segments):
-        start = float(getattr(seg, "start", 0.0) or 0.0)
-        end = float(getattr(seg, "end", 0.0) or 0.0)
-        text = str(getattr(seg, "text", "") or "").strip()
+        start = float(getattr(seg, "start", 0.0) if not isinstance(seg, dict) else seg.get("start", 0.0) or 0.0)
+        end = float(getattr(seg, "end", 0.0) if not isinstance(seg, dict) else seg.get("end", 0.0) or 0.0)
+        text = str(getattr(seg, "text", "") if not isinstance(seg, dict) else seg.get("text", "") or "").strip()
 
         # Discard empty text
         if not text:
@@ -200,35 +209,55 @@ def validate_and_normalize_segments(
                 continue
             end = min(end, video_duration)
 
-        avg_logprob = getattr(seg, "avg_logprob", None)
-        no_speech_prob = getattr(seg, "no_speech_prob", None)
+        avg_logprob = getattr(seg, "avg_logprob", None) if not isinstance(seg, dict) else seg.get("avg_logprob")
+        no_speech_prob = getattr(seg, "no_speech_prob", None) if not isinstance(seg, dict) else seg.get("no_speech_prob")
 
-        normalized.append({
+        # Normalize word timestamps if present
+        raw_words = getattr(seg, "words", None) if not isinstance(seg, dict) else seg.get("words")
+        normalized_words: Optional[List[Dict[str, Any]]] = None
+        if raw_words is not None:
+            normalized_words = []
+            for w in raw_words:
+                w_start = float(getattr(w, "start", 0.0) if not isinstance(w, dict) else w.get("start", 0.0) or 0.0)
+                w_end = float(getattr(w, "end", 0.0) if not isinstance(w, dict) else w.get("end", 0.0) or 0.0)
+                w_text = str(getattr(w, "word", "") if not isinstance(w, dict) else (w.get("word") or w.get("text") or "")).strip()
+                if not w_text:
+                    continue
+                w_start = max(0.0, w_start)
+                if w_end < w_start:
+                    w_end = w_start + 0.05
+                if video_duration and video_duration > 0:
+                    w_start = min(w_start, video_duration)
+                    w_end = min(w_end, video_duration)
+                w_prob = getattr(w, "probability", None) if not isinstance(w, dict) else w.get("probability")
+                normalized_words.append({
+                    "word": w_text,
+                    "start": round(w_start, 3),
+                    "end": round(w_end, 3),
+                    "probability": round(float(w_prob), 3) if w_prob is not None else None,
+                })
+
+        seg_dict: Dict[str, Any] = {
             "id": idx,
             "start": round(start, 2),
             "end": round(end, 2),
             "text": text,
             "avg_logprob": round(float(avg_logprob), 3) if avg_logprob is not None else None,
             "no_speech_prob": round(float(no_speech_prob), 3) if no_speech_prob is not None else None,
-        })
+        }
+        if normalized_words is not None:
+            seg_dict["words"] = normalized_words
+
+        normalized.append(seg_dict)
 
     return normalized
 
 
 def save_transcript_atomic(transcript_data: Dict[str, Any], output_path: Path):
     """Save transcript data to JSON file atomically."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = output_path.with_suffix(".tmp")
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(transcript_data, f, indent=2, ensure_ascii=False)
-        tmp_path.replace(output_path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except Exception:
-                pass
+    from app.storage import atomic_write_json
+    atomic_write_json(output_path, transcript_data, indent=2, ensure_ascii=False)
+
 
 
 def transcribe_video_job(
@@ -258,6 +287,54 @@ def transcribe_video_job(
             "Resubmit the upload job.",
         )
 
+    # Check if a valid transcript already exists with word timestamps and matching source identity
+    src_id = compute_source_identity(video_path)
+    transcript_json_path = job_dir / "transcript.json"
+    if transcript_json_path.exists():
+        try:
+            with open(transcript_json_path, "r", encoding="utf-8") as f:
+                existing_transcript = json.load(f)
+            cached_src_id = existing_transcript.get("source_identity")
+            if src_id and cached_src_id == src_id:
+                existing_segs = existing_transcript.get("segments", [])
+                if existing_segs:
+                    has_words = any(isinstance(seg.get("words"), list) and len(seg["words"]) > 0 for seg in existing_segs)
+                    if has_words:
+                        logger.info(
+                            f"Reusing existing transcript with valid word timestamps for job {job_id} "
+                            f"({len(existing_segs)} segments, source_identity={src_id})."
+                        )
+                        if progress_cb:
+                            progress_cb(100.0)
+                        return existing_transcript
+            # Identity mismatch, missing, or malformed: invalidate obsolete transcript and dependent candidates
+            logger.info(
+                "Transcript cache invalidated for job %s: source identity mismatch or missing (cached=%s, active=%s). Rebuilding...",
+                job_id, cached_src_id, src_id,
+            )
+            try:
+                transcript_json_path.unlink()
+            except Exception:
+                pass
+            stale_candidates = job_dir / "candidates.json"
+            if stale_candidates.exists():
+                try:
+                    stale_candidates.unlink()
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.warning(f"Could not load existing transcript.json for job {job_id}: {exc}")
+            try:
+                transcript_json_path.unlink()
+            except Exception:
+                pass
+            stale_candidates = job_dir / "candidates.json"
+            if stale_candidates.exists():
+                try:
+                    stale_candidates.unlink()
+                except Exception:
+                    pass
+
     # 1. Extract audio to 16kHz WAV in job workspace
     temp_wav_path = job_dir / "temp_audio_16k.wav"
     try:
@@ -270,13 +347,49 @@ def transcribe_video_job(
         )
         cancellation_registry.check_cancelled(job_id)
 
+        # Extract audio energy profile if enabled (Phase 4B / Phase 5B)
+        if getattr(settings, "ENABLE_AUDIO_ENERGY_SCORING", True):
+            audio_feat_path = job_dir / "audio_features.json"
+            try:
+                from app.audio_analysis import (
+                    extract_audio_energy_profile,
+                    load_audio_features,
+                    save_audio_features_atomic,
+                )
+
+                existing_profile = load_audio_features(
+                    audio_feat_path,
+                    expected_duration=video_duration,
+                    expected_source_identity=src_id,
+                )
+                if existing_profile is None:
+                    profile = extract_audio_energy_profile(
+                        temp_wav_path,
+                        job_id=job_id,
+                        source_identity=src_id,
+                    )
+                    if profile is not None:
+                        save_audio_features_atomic(profile, audio_feat_path)
+            except JobCancelledError:
+                raise
+            except Exception as a_exc:
+                logger.warning("Audio energy extraction non-fatal failure for job %s: %s", job_id, a_exc)
+
         if settings.MOCK_TRANSCRIPTION:
             # Deterministic mock inference for fast automated tests without external model downloads
+            class MockWord:
+                def __init__(self, word, start, end, probability=0.99):
+                    self.word = word
+                    self.start = start
+                    self.end = end
+                    self.probability = probability
+
             class MockSegment:
-                def __init__(self, start, end, text):
+                def __init__(self, start, end, text, words=None):
                     self.start = start
                     self.end = end
                     self.text = text
+                    self.words = words or []
                     self.avg_logprob = -0.1
                     self.no_speech_prob = 0.01
 
@@ -288,11 +401,11 @@ def transcribe_video_job(
                 duration = dur
 
             sample_phrases = [
-                "Welcome to Clipper AI, today we demonstrate end-to-end local video processing.",
+                "Welcome to Ezy-Clipper, today we demonstrate end-to-end local video processing.",
                 "Notice how speech transcription runs completely offline on your local machine.",
                 "Here is an important key takeaway: always validate every audio and video parameter.",
                 "Next up, let us examine subtitle styling, font rendering, and aspect ratio conversion.",
-                "In conclusion, Clipper AI delivers reliable candidate selection and seamless export.",
+                "In conclusion, Ezy-Clipper delivers reliable candidate selection and seamless export.",
             ]
             raw_segments = []
             curr_t = 0.0
@@ -304,17 +417,38 @@ def transcribe_video_job(
                     break
                 phrase = sample_phrases[idx % len(sample_phrases)]
                 idx += 1
-                raw_segments.append(MockSegment(start=round(curr_t, 2), end=seg_end, text=phrase))
+
+                # Generate synchronized mock words for each token
+                tokens = phrase.split()
+                seg_dur = seg_end - curr_t
+                step = seg_dur / max(1, len(tokens))
+                words_list = []
+                for w_idx, token in enumerate(tokens):
+                    w_start = round(curr_t + (w_idx * step), 3)
+                    w_end = round(min(seg_end, curr_t + ((w_idx + 1) * step)), 3)
+                    words_list.append(MockWord(token, w_start, w_end))
+
+                raw_segments.append(
+                    MockSegment(start=round(curr_t, 2), end=seg_end, text=phrase, words=words_list)
+                )
                 curr_t = round(seg_end + 0.4, 2)
                 if progress_cb and dur > 0:
                     progress_cb(min(100.0, (curr_t / dur) * 100.0))
 
             if not raw_segments:
+                default_words = [
+                    MockWord("Ezy-Clipper", 0.0, 0.4),
+                    MockWord("AI", 0.4, 0.8),
+                    MockWord("local", 0.8, 1.2),
+                    MockWord("test", 1.2, 1.6),
+                    MockWord("segment.", 1.6, min(2.0, dur)),
+                ]
                 raw_segments = [
                     MockSegment(
                         start=0.0,
                         end=min(2.0, dur),
-                        text="Clipper AI local test transcript segment.",
+                        text="Ezy-Clipper local test segment.",
+                        words=default_words,
                     )
                 ]
             info = MockInfo()
@@ -333,7 +467,7 @@ def transcribe_video_job(
                 segments_gen, info = model.transcribe(
                     str(temp_wav_path.resolve()),
                     beam_size=5,
-                    word_timestamps=False,
+                    word_timestamps=True,
                 )
 
                 raw_segments = []
@@ -380,18 +514,21 @@ def transcribe_video_job(
         # 4. Normalize & validate segments
         segments = validate_and_normalize_segments(raw_segments, video_duration)
 
+        now_iso = datetime.now(timezone.utc).isoformat()
         transcript_result = {
             "job_id": job_id,
+            "source_identity": src_id,
             "language": info.language if info else "unknown",
             "language_probability": round(float(info.language_probability), 3) if info else 0.0,
             "duration": round(float(info.duration), 2) if info else (video_duration or 0.0),
             "model": settings.WHISPER_MODEL,
+            "version": 1,
             "segments": segments,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": now_iso,
+            "updated_at": now_iso,
         }
 
         # 5. Persist transcript.json atomically
-        transcript_json_path = job_dir / "transcript.json"
         save_transcript_atomic(transcript_result, transcript_json_path)
 
         return transcript_result

@@ -437,14 +437,22 @@ def test_api_pipeline_integration(server_port: int, test_dir: Path):
     assert resp_ssrf.json()["error"]["code"] == "PROHIBITED_DESTINATION"
     print("  -> PASS: POST /api/jobs/from-url strictly blocks SSRF destinations")
 
-    # 3. Test POST /api/jobs/from-url with YouTube URL
+    # 3. Test POST /api/jobs/from-url with unsupported streaming portal and invalid YouTube syntax
+    resp_unsupported = client.post(
+        "/api/jobs/from-url",
+        json={"url": "https://www.tiktok.com/@creator/video/12345", "durations": [30]},
+    )
+    assert resp_unsupported.status_code == 422
+    assert resp_unsupported.json()["error"]["code"] == "UNSUPPORTED_PLATFORM"
+    print("  -> PASS: POST /api/jobs/from-url blocks unsupported portals with UNSUPPORTED_PLATFORM")
+
     resp_yt = client.post(
         "/api/jobs/from-url",
         json={"url": "https://www.youtube.com/watch?v=123", "durations": [30]},
     )
     assert resp_yt.status_code == 422
-    assert resp_yt.json()["error"]["code"] == "UNSUPPORTED_PLATFORM"
-    print("  -> PASS: POST /api/jobs/from-url blocks YouTube with UNSUPPORTED_PLATFORM")
+    assert resp_yt.json()["error"]["code"] == "INVALID_YOUTUBE_URL"
+    print("  -> PASS: POST /api/jobs/from-url validates YouTube URL syntax with INVALID_YOUTUBE_URL")
 
     # 4. Valid URL Import into full pipeline (ALLOW_LOCAL_URL_IMPORT=True for local test server)
     settings.ALLOW_LOCAL_URL_IMPORT = True
@@ -538,6 +546,11 @@ def main():
     print("=== STARTING PHASE 7 COMPREHENSIVE TEST SUITE ===")
 
     test_data_dir = Path(tempfile.mkdtemp(prefix="clipper_phase7_"))
+    orig_data_dir = settings.DATA_DIR
+    orig_jobs_dir = settings.JOBS_DIR
+    orig_db_path = settings.DB_PATH
+    orig_allow_local = settings.ALLOW_LOCAL_URL_IMPORT
+    orig_mock_trans = settings.MOCK_TRANSCRIPTION
     try:
         settings.DATA_DIR = test_data_dir
         settings.JOBS_DIR = test_data_dir / "jobs"
@@ -568,6 +581,11 @@ def main():
         print("\n=== ALL PHASE 7 URL IMPORT TESTS PASSED SUCCESSFULLY! ===")
 
     finally:
+        settings.DATA_DIR = orig_data_dir
+        settings.JOBS_DIR = orig_jobs_dir
+        settings.DB_PATH = orig_db_path
+        settings.ALLOW_LOCAL_URL_IMPORT = orig_allow_local
+        settings.MOCK_TRANSCRIPTION = orig_mock_trans
         shutil.rmtree(test_data_dir, ignore_errors=True)
 
 

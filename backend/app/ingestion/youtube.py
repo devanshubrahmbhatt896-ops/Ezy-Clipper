@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
-from app.config import settings
+from app.config import get_max_download_bytes, get_max_download_mb, settings
 from app.ingestion.base import (
     BaseMediaIngestionAdapter,
     IngestionError,
@@ -14,11 +14,54 @@ from app.ingestion.base import (
     IngestResult,
     check_cancellation,
     check_disk_space,
+    check_runtime_free_space,
 )
 from app.media import MediaValidationError, probe_video, sanitize_filename
 from app.youtube import extract_youtube_video_id, is_youtube_url
 
-logger = logging.getLogger("clipper.ingestion.youtube")
+logger = logging.getLogger("ezy_clipper.ingestion.youtube")
+
+
+def estimate_ytdlp_filesize(info: Any) -> Optional[int]:
+    """Estimate video size in bytes from yt-dlp metadata."""
+    if not isinstance(info, dict):
+        return None
+
+    # Direct filesize or approximate filesize
+    sz = info.get("filesize") or info.get("filesize_approx")
+    if sz and isinstance(sz, (int, float)) and sz > 0:
+        return int(sz)
+
+    # If requested_formats (bestvideo + bestaudio) present
+    req_formats = info.get("requested_formats")
+    if req_formats and isinstance(req_formats, list):
+        total = 0
+        has_size = False
+        for f in req_formats:
+            if isinstance(f, dict):
+                f_sz = f.get("filesize") or f.get("filesize_approx")
+                if f_sz and isinstance(f_sz, (int, float)) and f_sz > 0:
+                    total += int(f_sz)
+                    has_size = True
+                elif f.get("tbr") and info.get("duration"):
+                    try:
+                        total += int((float(f["tbr"]) * 1000 / 8) * float(info["duration"]))
+                        has_size = True
+                    except (ValueError, TypeError):
+                        pass
+        if has_size and total > 0:
+            return total
+
+    # Fallback to duration and total bitrate (tbr in kbps)
+    duration = info.get("duration")
+    tbr = info.get("tbr")
+    if duration and tbr:
+        try:
+            return int((float(tbr) * 1000 / 8) * float(duration))
+        except (ValueError, TypeError):
+            pass
+
+    return None
 
 
 def _map_ytdlp_error_to_ingestion_error(exc: Exception) -> IngestionError:
@@ -55,10 +98,11 @@ def _map_ytdlp_error_to_ingestion_error(exc: Exception) -> IngestionError:
         )
 
     if "filesize" in lower or "too large" in lower:
+        max_mb = get_max_download_mb()
         return IngestionError(
             "FILE_TOO_LARGE",
-            f"Remote YouTube video exceeds maximum limit of {settings.MAX_UPLOAD_MB} MB.",
-            f"Choose a video smaller than {settings.MAX_UPLOAD_MB} MB.",
+            f"Remote YouTube video exceeds maximum limit of {max_mb} MB.",
+            f"Choose a video smaller than {max_mb} MB.",
         )
 
     return IngestionError(
@@ -165,11 +209,22 @@ class YouTubeIngestionAdapter(BaseMediaIngestionAdapter):
                         "Choose a shorter video (under 2 hours).",
                     )
 
+                max_bytes = get_max_download_bytes()
+                max_mb = get_max_download_mb()
+                est_size = estimate_ytdlp_filesize(info)
+                if max_bytes is not None and est_size is not None and est_size > max_bytes:
+                    est_str = f"{est_size / (1024 * 1024):.1f} MB" if est_size >= 1024 * 1024 else f"{est_size / (1024 * 1024):.2f} MB"
+                    raise IngestionError(
+                        "FILE_TOO_LARGE",
+                        f"Estimated video size ({est_str}) exceeds maximum limit of {max_mb} MB.",
+                        f"Choose a video smaller than {max_mb} MB.",
+                    )
+
                 return IngestionMetadata(
                     source_url=source,
                     title=title,
                     duration_sec=duration,
-                    expected_size_bytes=info.get("filesize") or info.get("filesize_approx"),
+                    expected_size_bytes=est_size,
                     mime_type="video/mp4",
                     extra={
                         "video_id": video_id,
@@ -196,7 +251,7 @@ class YouTubeIngestionAdapter(BaseMediaIngestionAdapter):
         Downloads storage, create a safe job workspace copy, and validate with FFprobe.
         """
         check_cancellation(cancel_event)
-        check_disk_space(destination_dir, min_free_mb=getattr(settings, "INGESTION_MIN_DISK_FREE_MB", 2048))
+        check_disk_space(destination_dir, min_free_mb=getattr(settings, "INGESTION_MIN_DISK_FREE_MB", 250))
 
         if not getattr(settings, "ENABLE_YOUTUBE_MEDIA_INGESTION", True):
             raise IngestionError(
@@ -229,25 +284,52 @@ class YouTubeIngestionAdapter(BaseMediaIngestionAdapter):
 
         # Expected output filename and template in centralized target directory
         out_tmpl = str(target_dir / f"youtube_{video_id}.%(ext)s")
+        max_bytes = get_max_download_bytes()
+        max_mb = get_max_download_mb()
+        last_disk_check_bytes = 0
 
         def progress_hook(d: Dict[str, Any]) -> None:
+            nonlocal last_disk_check_bytes
             check_cancellation(cancel_event)
             status = d.get("status")
             if status == "downloading":
                 downloaded = d.get("downloaded_bytes", 0)
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                if downloaded > settings.MAX_UPLOAD_BYTES:
-                    raise IngestionError(
-                        "FILE_TOO_LARGE",
-                        f"Downloaded stream exceeded maximum limit of {settings.MAX_UPLOAD_MB} MB.",
-                        f"Choose a video smaller than {settings.MAX_UPLOAD_MB} MB.",
-                    )
+                if max_bytes is not None:
+                    if total > 0 and total > max_bytes:
+                        total_str = f"{total / (1024 * 1024):.1f} MB" if total >= 1024 * 1024 else f"{total / (1024 * 1024):.2f} MB"
+                        raise IngestionError(
+                            "FILE_TOO_LARGE",
+                            f"Remote video size ({total_str}) exceeds maximum limit of {max_mb} MB.",
+                            f"Choose a video smaller than {max_mb} MB.",
+                        )
+                    if downloaded > max_bytes:
+                        dl_str = f"{downloaded / (1024 * 1024):.1f} MB" if downloaded >= 1024 * 1024 else f"{downloaded / (1024 * 1024):.2f} MB"
+                        raise IngestionError(
+                            "FILE_TOO_LARGE",
+                            f"Downloaded stream ({dl_str}) exceeded maximum limit of {max_mb} MB.",
+                            f"Choose a video smaller than {max_mb} MB.",
+                        )
+
+                # Periodic runtime disk space check every ~32 MB
+                if downloaded - last_disk_check_bytes > (32 * 1024 * 1024):
+                    last_disk_check_bytes = downloaded
+                    check_runtime_free_space(target_dir)
+
                 if progress_cb and total > 0:
                     pct = min(100.0, max(0.0, (downloaded / total) * 100.0))
                     progress_cb(pct, downloaded, total)
             elif status == "finished":
+                downloaded = d.get("downloaded_bytes", 0)
+                if max_bytes is not None and downloaded > max_bytes:
+                    dl_str = f"{downloaded / (1024 * 1024):.1f} MB" if downloaded >= 1024 * 1024 else f"{downloaded / (1024 * 1024):.2f} MB"
+                    raise IngestionError(
+                        "FILE_TOO_LARGE",
+                        f"Downloaded stream ({dl_str}) exceeded maximum limit of {max_mb} MB.",
+                        f"Choose a video smaller than {max_mb} MB.",
+                    )
                 if progress_cb:
-                    total = d.get("total_bytes") or d.get("downloaded_bytes") or 0
+                    total = d.get("total_bytes") or downloaded or 0
                     progress_cb(100.0, total, total)
 
         captured_paths: list[str] = []
@@ -271,9 +353,10 @@ class YouTubeIngestionAdapter(BaseMediaIngestionAdapter):
             "socket_timeout": getattr(settings, "URL_IMPORT_TIMEOUT_SECONDS", 30),
             "progress_hooks": [progress_hook],
             "postprocessor_hooks": [post_hook],
-            "max_filesize": settings.MAX_UPLOAD_BYTES,
             "logger": capture_logger,
         }
+        if max_bytes is not None:
+            ydl_opts["max_filesize"] = max_bytes
         if ffmpeg_bin:
             ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
 
@@ -298,17 +381,18 @@ class YouTubeIngestionAdapter(BaseMediaIngestionAdapter):
                 self._cleanup_temp_files(destination_dir, video_id)
             raise _map_ytdlp_error_to_ingestion_error(exc)
 
-        # Check if yt-dlp aborted internally due to max-filesize constraint
-        for msg in capture_logger.messages:
-            if "larger than max-filesize" in msg.lower():
-                self._cleanup_temp_files(target_dir, video_id)
-                if destination_dir.resolve() != target_dir.resolve():
-                    self._cleanup_temp_files(destination_dir, video_id)
-                raise IngestionError(
-                    "FILE_TOO_LARGE",
-                    f"Remote video stream exceeded maximum allowed limit of {settings.MAX_UPLOAD_MB} MB.",
-                    f"Choose a shorter video or one smaller than {settings.MAX_UPLOAD_MB} MB.",
-                )
+        # Check if yt-dlp aborted internally due to max-filesize constraint (if configured)
+        if max_bytes is not None:
+            for msg in capture_logger.messages:
+                if "larger than max-filesize" in msg.lower():
+                    self._cleanup_temp_files(target_dir, video_id)
+                    if destination_dir.resolve() != target_dir.resolve():
+                        self._cleanup_temp_files(destination_dir, video_id)
+                    raise IngestionError(
+                        "FILE_TOO_LARGE",
+                        f"Remote video stream exceeded maximum allowed limit of {max_mb} MB.",
+                        f"Choose a shorter video or one smaller than {max_mb} MB.",
+                    )
 
         # Locate downloaded output file via yt-dlp API and fallback searches
         candidate_paths: list[Path] = []
@@ -507,6 +591,7 @@ class YouTubeIngestionAdapter(BaseMediaIngestionAdapter):
         """Safely remove leftover partial or temporary files without deleting finalized media."""
         try:
             for pattern in (
+                f"youtube_{video_id}.*",
                 f"yt_raw_{video_id}_*",
                 f"*{video_id}*.part",
                 f"*{video_id}*.ytdl",

@@ -12,11 +12,19 @@ from app.eta import eta_tracker
 from app.hardware import resolve_hardware_mode
 from app.ingestion.base import IngestionError
 from app.media import MediaValidationError, probe_video
+from app.recovery import (
+    CheckpointManager,
+    ErrorCategory,
+    classify_error,
+    evaluate_recovery_action,
+    get_job_pipeline_lock,
+    sleep_with_cancellation_check,
+)
 from app.storage import get_job, get_project, save_clip_thumbnail_record, sync_project_json, update_job_status
 from app.thumbnails import extract_source_candidate_thumbnail
 from app.transcription import TranscriptionError, transcribe_video_job
 
-logger = logging.getLogger("clipper.jobs")
+logger = logging.getLogger("ezy_clipper.jobs")
 
 
 def get_job_dir(job_id: str) -> Path:
@@ -54,307 +62,388 @@ def process_job_pipeline(job_id: str, file_path: Path):
     5-6. Render & thumbnails (on-demand or pre-render)
     7. Finalizing project files
     """
-    start_time = time.monotonic()
-    job_dir = get_job_dir(job_id)
-
-    file_path = Path(file_path).resolve()
-    if file_path.is_dir() or not file_path.is_file():
-        logger.error("process_job_pipeline received a directory or non-file path: %s", file_path)
-        update_job_status(
-            job_id=job_id,
-            status="failed",
-            stage="Media validation failed",
-            message=f"Target media path is not a valid file: {file_path}",
-            error_code="INVALID_MEDIA_PATH",
-            error_message="A directory path or invalid file was provided instead of a video file.",
-            error_action="Please provide a valid media file path rather than a folder.",
-        )
-        cleanup_job_workspace(job_id)
-        return
-    job_record = get_job(job_id) or {}
-    durations = job_record.get("durations", [30])
-    aspect_ratio = job_record.get("aspect_ratio", "9:16")
-    instructions = job_record.get("instructions")
-    target_clip_count = int(job_record.get("target_clip_count") or 3)
-    hardware_pref = job_record.get("hardware_mode", "auto")
-    project_id = job_record.get("project_id")
-
-    # Resolve active hardware inference mode
-    resolved_mode, actual_device, actual_compute, hw_warn = resolve_hardware_mode(hardware_pref)
-    if hw_warn:
-        logger.info("Hardware resolution note for job %s: %s", job_id, hw_warn)
-
-    if resolved_mode == "gpu_unavailable":
-        update_job_status(
-            job_id=job_id,
-            status="failed",
-            stage="Hardware initialization failed",
-            message=hw_warn or "Explicit GPU mode requested, but CUDA runtime library cublas64_12.dll is not available.",
-            error_code="CUDA_UNAVAILABLE",
-            error_message=hw_warn or "CUDA runtime library cublas64_12.dll is not available.",
-            error_action="Switch hardware preference to CPU or Auto to process this video.",
-            actual_device="cpu",
-            actual_compute_type="int8",
-        )
+    pipeline_lock = get_job_pipeline_lock(job_id)
+    if not pipeline_lock.acquire(blocking=False):
+        logger.warning("Pipeline lock already held for job %s; preventing duplicate concurrent processing.", job_id)
         return
 
     try:
-        cancellation_registry.check_cancelled(job_id)
+        start_time = time.monotonic()
+        job_dir = get_job_dir(job_id)
 
-        # Stage 2: Media Validation
-        update_job_status(
-            job_id=job_id,
-            status="validating",
-            stage="Validating media stream",
-            message="Inspecting media streams and audio track with FFprobe...",
-            stage_progress=10.0,
-            progress=0.15,
-            elapsed_seconds=round(time.monotonic() - start_time, 1),
-            actual_device=actual_device,
-            actual_compute_type=actual_compute,
-        )
+        file_path = Path(file_path).resolve()
+        if file_path.is_dir() or not file_path.is_file():
+            logger.error("process_job_pipeline received a directory or non-file path: %s", file_path)
+            update_job_status(
+                job_id=job_id,
+                status="failed",
+                stage="Media validation failed",
+                message=f"Target media path is not a valid file: {file_path}",
+                error_code="INVALID_MEDIA_PATH",
+                error_message="A directory path or invalid file was provided instead of a video file.",
+                error_action="Please provide a valid media file path rather than a folder.",
+                last_error_category=ErrorCategory.MEDIA_CORRUPT_OR_UNSUPPORTED.value,
+            )
+            cleanup_job_workspace(job_id)
+            return
+        job_record = get_job(job_id) or {}
+        durations = job_record.get("durations", [30])
+        aspect_ratio = job_record.get("aspect_ratio", "9:16")
+        instructions = job_record.get("instructions")
+        target_clip_count = int(job_record.get("target_clip_count") or 3)
+        hardware_pref = job_record.get("hardware_mode", "auto")
+        project_id = job_record.get("project_id")
+
+        # Resolve active hardware inference mode
+        resolved_mode, actual_device, actual_compute, hw_warn = resolve_hardware_mode(hardware_pref)
+        if hw_warn:
+            logger.info("Hardware resolution note for job %s: %s", job_id, hw_warn)
+
+        if resolved_mode == "gpu_unavailable":
+            update_job_status(
+                job_id=job_id,
+                status="failed",
+                stage="Hardware initialization failed",
+                message=hw_warn or "Explicit GPU mode requested, but CUDA runtime library cublas64_12.dll is not available.",
+                error_code="CUDA_UNAVAILABLE",
+                error_message=hw_warn or "CUDA runtime library cublas64_12.dll is not available.",
+                error_action="Switch hardware preference to CPU or Auto to process this video.",
+                actual_device="cpu",
+                actual_compute_type="int8",
+                last_error_category=ErrorCategory.DEPENDENCY_MISSING.value,
+            )
+            return
 
         try:
-            metadata = probe_video(file_path)
-        except MediaValidationError as err:
+            cancellation_registry.check_cancelled(job_id)
+
+            # Stage 2: Media Validation
             update_job_status(
                 job_id=job_id,
-                status="failed",
-                stage="Validation failed",
-                message=err.message,
-                error_code=err.code,
-                error_message=err.message,
-                error_action=err.action,
-            )
-            cleanup_job_workspace(job_id)
-            return
-        except Exception as exc:
-            update_job_status(
-                job_id=job_id,
-                status="failed",
-                stage="Validation failed",
-                message=f"Unexpected error during media inspection: {exc}",
-                error_code="VALIDATION_ERROR",
-                error_message=str(exc),
-                error_action="Please try again with a different video file.",
-            )
-            cleanup_job_workspace(job_id)
-            return
-
-        cancellation_registry.check_cancelled(job_id)
-
-        # Check audio presence
-        if not metadata.get("has_audio"):
-            update_job_status(
-                job_id=job_id,
-                status="failed",
-                stage="Transcription failed",
-                message="Uploaded video has no audio stream to transcribe.",
-                metadata=metadata,
-                error_code="NO_AUDIO_TRACK",
-                error_message="Video does not contain an audio track.",
-                error_action="Upload a video file with an active spoken audio track.",
-            )
-            return
-
-        source_dur = float(metadata.get("duration_seconds", 0.0))
-
-        # Stage 3: Transcription - Model Initialization & Audio Preparation
-        update_job_status(
-            job_id=job_id,
-            status="transcribing",
-            stage="Preparing speech transcription",
-            message=f"Preparing faster-whisper model on {actual_device.upper()} ({actual_compute})...",
-            metadata=metadata,
-            stage_progress=0.0,
-            progress=0.20,
-            elapsed_seconds=round(time.monotonic() - start_time, 1),
-            actual_device=actual_device,
-            actual_compute_type=actual_compute,
-        )
-
-        last_transcribe_update = 0.0
-
-        def on_transcribe_progress(pct: float):
-            nonlocal last_transcribe_update
-            now = time.monotonic()
-            if now - last_transcribe_update < 0.5 and pct < 100.0:
-                return
-            last_transcribe_update = now
-            elapsed = time.monotonic() - start_time
-            overall_pct, eta_sec, _ = eta_tracker.calculate_eta_and_progress(
-                job_id=job_id,
-                stage_id="transcribing",
-                stage_progress=pct,
-                elapsed_seconds=elapsed,
-                source_duration_sec=source_dur,
-                device=actual_device,
-                target_clip_count=target_clip_count,
-            )
-            update_job_status(
-                job_id=job_id,
-                status="transcribing",
-                stage=f"Transcribing speech ({pct:.0f}%)",
-                message=f"Extracting timestamped speech on {actual_device.upper()} ({pct:.0f}%)...",
-                stage_progress=round(pct, 1),
-                progress=round(overall_pct / 100.0, 3),
-                eta_seconds=eta_sec,
-                elapsed_seconds=round(elapsed, 1),
+                status="validating",
+                stage="Validating media stream",
+                message="Inspecting media streams and audio track with FFprobe...",
+                stage_progress=10.0,
+                progress=0.15,
+                elapsed_seconds=round(time.monotonic() - start_time, 1),
                 actual_device=actual_device,
                 actual_compute_type=actual_compute,
             )
 
-        try:
-            transcript_data = transcribe_video_job(
-                job_id=job_id,
-                video_path=file_path,
-                job_dir=job_dir,
-                has_audio=True,
-                video_duration=source_dur,
-                device=actual_device,
-                compute_type=actual_compute,
-                progress_cb=on_transcribe_progress,
-            )
-
-            summary = {
-                "has_transcript": True,
-                "language": transcript_data.get("language", "unknown"),
-                "language_probability": transcript_data.get("language_probability", 0.0),
-                "segment_count": len(transcript_data.get("segments", [])),
-            }
-
-        except JobCancelledError:
-            raise
-        except TranscriptionError as err:
-            # If Auto mode was requested and CUDA failed due to missing libraries, fall back to CPU int8
-            if hardware_pref == "auto" and actual_device == "cuda" and (
-                err.code in ("CUDA_DLL_MISSING", "MODEL_INIT_FAILED")
-                or "cublas" in err.message.lower()
-                or "cuda" in err.message.lower()
-            ):
-                logger.warning(
-                    f"CUDA transcription failed in Auto mode for job {job_id}; falling back to CPU (int8): {err.message}"
-                )
-                actual_device = "cpu"
-                actual_compute = "int8"
+            try:
+                metadata = probe_video(file_path)
+            except JobCancelledError:
+                raise
+            except MediaValidationError as err:
+                cat, _, _ = classify_error(err)
                 update_job_status(
                     job_id=job_id,
-                    status="transcribing",
-                    stage="Preparing speech transcription (CPU fallback)",
-                    message="CUDA execution unavailable; falling back to faster-whisper on CPU (int8)...",
-                    metadata=metadata,
-                    stage_progress=0.0,
-                    progress=0.20,
-                    elapsed_seconds=round(time.monotonic() - start_time, 1),
-                    actual_device="cpu",
-                    actual_compute_type="int8",
+                    status="failed",
+                    stage="Validation failed",
+                    message=err.message,
+                    error_code=err.code,
+                    error_message=err.message,
+                    error_action=err.action,
+                    last_error_category=cat.value,
                 )
-                try:
-                    transcript_data = transcribe_video_job(
-                        job_id=job_id,
-                        video_path=file_path,
-                        job_dir=job_dir,
-                        has_audio=True,
-                        video_duration=source_dur,
-                        device="cpu",
-                        compute_type="int8",
-                        progress_cb=on_transcribe_progress,
-                    )
-                    summary = {
-                        "has_transcript": True,
-                        "language": transcript_data.get("language", "unknown"),
-                        "language_probability": transcript_data.get("language_probability", 0.0),
-                        "segment_count": len(transcript_data.get("segments", [])),
-                    }
-                except JobCancelledError:
-                    raise
-                except Exception as fb_err:
-                    update_job_status(
-                        job_id=job_id,
-                        status="failed",
-                        stage="Transcription failed",
-                        message=getattr(fb_err, "message", str(fb_err)),
-                        metadata=metadata,
-                        error_code=getattr(fb_err, "code", "TRANSCRIPTION_FAILED"),
-                        error_message=str(fb_err),
-                        error_action="Check input media and try again.",
-                        actual_device="cpu",
-                        actual_compute_type="int8",
-                    )
-                    return
-            else:
+                cleanup_job_workspace(job_id)
+                return
+            except Exception as exc:
+                cat, _, _ = classify_error(exc)
+                update_job_status(
+                    job_id=job_id,
+                    status="failed",
+                    stage="Validation failed",
+                    message=f"Unexpected error during media inspection: {exc}",
+                    error_code="VALIDATION_ERROR",
+                    error_message=str(exc),
+                    error_action="Please try again with a different video file.",
+                    last_error_category=cat.value,
+                )
+                cleanup_job_workspace(job_id)
+                return
+
+            cancellation_registry.check_cancelled(job_id)
+
+            # Check audio presence
+            if not metadata.get("has_audio"):
                 update_job_status(
                     job_id=job_id,
                     status="failed",
                     stage="Transcription failed",
-                    message=err.message,
+                    message="Uploaded video has no audio stream to transcribe.",
                     metadata=metadata,
-                    error_code=err.code,
-                    error_message=err.message,
-                    error_action=err.action,
+                    error_code="NO_AUDIO_TRACK",
+                    error_message="Video does not contain an audio track.",
+                    error_action="Upload a video file with an active spoken audio track.",
+                    last_error_category=ErrorCategory.MEDIA_CORRUPT_OR_UNSUPPORTED.value,
+                )
+                return
+
+            source_dur = float(metadata.get("duration_seconds", 0.0))
+
+            # Stage 3: Transcription - Model Initialization & Audio Preparation
+            last_transcribe_update = 0.0
+
+            def on_transcribe_progress(pct: float):
+                nonlocal last_transcribe_update
+                now = time.monotonic()
+                if now - last_transcribe_update < 0.5 and pct < 100.0:
+                    return
+                last_transcribe_update = now
+                elapsed = time.monotonic() - start_time
+                overall_pct, eta_sec, _ = eta_tracker.calculate_eta_and_progress(
+                    job_id=job_id,
+                    stage_id="transcribing",
+                    stage_progress=pct,
+                    elapsed_seconds=elapsed,
+                    source_duration_sec=source_dur,
+                    device=actual_device,
+                    target_clip_count=target_clip_count,
+                )
+                update_job_status(
+                    job_id=job_id,
+                    status="transcribing",
+                    stage=f"Transcribing speech ({pct:.0f}%)",
+                    message=f"Extracting timestamped speech on {actual_device.upper()} ({pct:.0f}%)...",
+                    stage_progress=round(pct, 1),
+                    progress=round(overall_pct / 100.0, 3),
+                    eta_seconds=eta_sec,
+                    elapsed_seconds=round(elapsed, 1),
                     actual_device=actual_device,
                     actual_compute_type=actual_compute,
                 )
-                return
-        except Exception as exc:
-            logger.exception("Unexpected error during speech transcription")
-            update_job_status(
-                job_id=job_id,
-                status="failed",
-                stage="Transcription failed",
-                message=f"Transcription failed: {exc}",
-                metadata=metadata,
-                error_code="TRANSCRIPTION_FAILED",
-                error_message=str(exc),
-                error_action="Try again or check model configuration.",
-                actual_device=actual_device,
-                actual_compute_type=actual_compute,
-            )
-            return
 
-        cancellation_registry.check_cancelled(job_id)
+            # Check if a valid transcript checkpoint already exists
+            transcript_checkpoint = CheckpointManager.get_transcript_checkpoint(job_id)
+            if transcript_checkpoint:
+                logger.info("Found valid transcript checkpoint for job %s; reusing checkpoint.", job_id)
+                transcript_data = transcript_checkpoint
+                summary = {
+                    "has_transcript": True,
+                    "language": transcript_data.get("language", "unknown"),
+                    "language_probability": transcript_data.get("language_probability", 0.0),
+                    "segment_count": len(transcript_data.get("segments", [])),
+                }
+                update_job_status(
+                    job_id=job_id,
+                    status="transcribing",
+                    stage="Reusing valid transcription checkpoint",
+                    message=f"Valid transcript checkpoint found with {summary['segment_count']} segments.",
+                    metadata=metadata,
+                    transcript_summary=summary,
+                    stage_progress=100.0,
+                    progress=0.60,
+                    last_checkpoint="transcription",
+                    actual_device=actual_device,
+                    actual_compute_type=actual_compute,
+                )
+            else:
+                max_transcription_attempts = 3
+                current_attempt = int(job_record.get("attempt_count") or 0)
+                transcript_data = None
+                summary = None
 
-        # Stage 4: Candidate Selection
-        elapsed = time.monotonic() - start_time
-        overall_pct, eta_sec, _ = eta_tracker.calculate_eta_and_progress(
-            job_id=job_id,
-            stage_id="selecting",
-            stage_progress=50.0,
-            elapsed_seconds=elapsed,
-            source_duration_sec=source_dur,
-            device=actual_device,
-            target_clip_count=target_clip_count,
-        )
+                while current_attempt < max_transcription_attempts:
+                    cancellation_registry.check_cancelled(job_id)
+                    update_job_status(
+                        job_id=job_id,
+                        status="transcribing",
+                        stage="Preparing speech transcription",
+                        message=f"Preparing faster-whisper model on {actual_device.upper()} ({actual_compute})...",
+                        metadata=metadata,
+                        stage_progress=0.0,
+                        progress=0.20,
+                        elapsed_seconds=round(time.monotonic() - start_time, 1),
+                        actual_device=actual_device,
+                        actual_compute_type=actual_compute,
+                        attempt_count=current_attempt + 1,
+                    )
 
-        update_job_status(
-            job_id=job_id,
-            status="selecting",
-            stage="Finding and ranking highlights",
-            message=f"Transcription complete ({summary['segment_count']} segments). Scoring and selecting up to {target_clip_count} clips...",
-            metadata=metadata,
-            transcript_summary=summary,
-            stage_progress=50.0,
-            progress=round(overall_pct / 100.0, 3),
-            eta_seconds=eta_sec,
-            elapsed_seconds=round(elapsed, 1),
-            actual_device=actual_device,
-            actual_compute_type=actual_compute,
-        )
+                    try:
+                        transcript_data = transcribe_video_job(
+                            job_id=job_id,
+                            video_path=file_path,
+                            job_dir=job_dir,
+                            has_audio=True,
+                            video_duration=source_dur,
+                            device=actual_device,
+                            compute_type=actual_compute,
+                            progress_cb=on_transcribe_progress,
+                        )
+                        summary = {
+                            "has_transcript": True,
+                            "language": transcript_data.get("language", "unknown"),
+                            "language_probability": transcript_data.get("language_probability", 0.0),
+                            "segment_count": len(transcript_data.get("segments", [])),
+                        }
+                        update_job_status(
+                            job_id=job_id,
+                            status="transcribing",
+                            stage="Speech transcription complete",
+                            last_checkpoint="transcription",
+                            transcript_summary=summary,
+                        )
+                        break
+                    except JobCancelledError:
+                        raise
+                    except Exception as exc:
+                        cancellation_registry.check_cancelled(job_id)
+                        cat, reason, is_retryable = classify_error(exc)
+                        rec_action = evaluate_recovery_action(
+                            job_id=job_id,
+                            stage="transcribing",
+                            exc=exc,
+                            attempt_count=current_attempt,
+                            elapsed_recovery_seconds=time.monotonic() - start_time,
+                            current_device=actual_device,
+                        )
+                        logger.warning(
+                            "Transcription attempt %d failed for job %s: category=%s, action=%s, error=%s",
+                            current_attempt + 1, job_id, cat.value, rec_action.action, exc
+                        )
 
-        try:
-            cand_result = select_and_persist_candidates(
-                job_id=job_id,
-                job_dir=job_dir,
-                source_duration=source_dur,
-                durations=durations,
-                aspect_ratio=aspect_ratio,
-                instructions=instructions,
-                target_clip_count=target_clip_count,
-            )
+                        if rec_action.action == "switch_to_cpu" and actual_device == "cuda":
+                            logger.warning(
+                                "GPU transcription failed. Retrying speech transcription on CPU (int8) for job %s: %s",
+                                job_id, exc
+                            )
+                            actual_device = "cpu"
+                            actual_compute = "int8"
+                            current_attempt += 1
+                            update_job_status(
+                                job_id=job_id,
+                                status="recovering",
+                                stage="Switching to CPU transcription",
+                                message="GPU transcription failed. Retrying speech transcription on CPU (int8)...",
+                                last_error_category=cat.value,
+                                attempt_count=current_attempt,
+                                actual_device="cpu",
+                                actual_compute_type="int8",
+                            )
+                            try:
+                                import torch
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                            except Exception:
+                                pass
+                            sleep_with_cancellation_check(0.2, job_id)
+                            continue
+                        elif rec_action.should_retry:
+                            current_attempt += 1
+                            delay = rec_action.backoff_seconds
+                            update_job_status(
+                                job_id=job_id,
+                                status="retrying",
+                                stage=f"Retrying transcription (attempt {current_attempt + 1})",
+                                message=f"Transient failure ({cat.value}): {exc}. Retrying in {delay:.1f}s...",
+                                last_error_category=cat.value,
+                                attempt_count=current_attempt,
+                            )
+                            sleep_with_cancellation_check(delay, job_id)
+                            continue
+                        else:
+                            err_code = getattr(exc, "code", rec_action.error_code)
+                            err_msg = getattr(exc, "message", str(exc))
+                            err_act = getattr(exc, "action", rec_action.error_action)
+                            update_job_status(
+                                job_id=job_id,
+                                status="failed",
+                                stage="Transcription failed",
+                                message=f"Transcription failed: {err_msg}",
+                                metadata=metadata,
+                                error_code=err_code,
+                                error_message=err_msg,
+                                error_action=err_act,
+                                last_error_category=cat.value,
+                                attempt_count=current_attempt + 1,
+                                actual_device=actual_device,
+                                actual_compute_type=actual_compute,
+                            )
+                            return
 
-            cand_summary = cand_result["summary"]
-            cand_count = cand_summary["candidate_count"]
-            explanation = cand_summary.get("explanation") or f"{cand_count} of {target_clip_count} requested clips generated."
+            cancellation_registry.check_cancelled(job_id)
+
+            # Stage 4: Candidate Selection
+            candidates_checkpoint = CheckpointManager.get_candidates_checkpoint(job_id)
+            if candidates_checkpoint:
+                logger.info("Found valid candidates checkpoint for job %s; reusing checkpoint.", job_id)
+                cand_result = candidates_checkpoint
+                cand_summary = cand_result.get("summary", {})
+                cand_count = cand_summary.get("candidate_count", 0)
+                explanation = cand_summary.get("explanation") or f"{cand_count} of {target_clip_count} requested clips loaded from checkpoint."
+                update_job_status(
+                    job_id=job_id,
+                    status="selecting",
+                    stage="Restored from candidates checkpoint",
+                    last_checkpoint="candidates",
+                    candidate_summary=cand_summary,
+                )
+            else:
+                elapsed = time.monotonic() - start_time
+                overall_pct, eta_sec, _ = eta_tracker.calculate_eta_and_progress(
+                    job_id=job_id,
+                    stage_id="selecting",
+                    stage_progress=50.0,
+                    elapsed_seconds=elapsed,
+                    source_duration_sec=source_dur,
+                    device=actual_device,
+                    target_clip_count=target_clip_count,
+                )
+
+                update_job_status(
+                    job_id=job_id,
+                    status="selecting",
+                    stage="Finding and ranking highlights",
+                    message=f"Transcription complete ({summary['segment_count']} segments). Scoring and selecting up to {target_clip_count} clips...",
+                    metadata=metadata,
+                    transcript_summary=summary,
+                    stage_progress=50.0,
+                    progress=round(overall_pct / 100.0, 3),
+                    eta_seconds=eta_sec,
+                    elapsed_seconds=round(elapsed, 1),
+                    actual_device=actual_device,
+                    actual_compute_type=actual_compute,
+                )
+
+                try:
+                    cand_result = select_and_persist_candidates(
+                        job_id=job_id,
+                        job_dir=job_dir,
+                        source_duration=source_dur,
+                        durations=durations,
+                        aspect_ratio=aspect_ratio,
+                        instructions=instructions,
+                        target_clip_count=target_clip_count,
+                    )
+                    cand_summary = cand_result["summary"]
+                    cand_count = cand_summary["candidate_count"]
+                    explanation = cand_summary.get("explanation") or f"{cand_count} of {target_clip_count} requested clips generated."
+                    update_job_status(
+                        job_id=job_id,
+                        status="selecting",
+                        stage="Highlights selection complete",
+                        last_checkpoint="candidates",
+                        candidate_summary=cand_summary,
+                    )
+                except JobCancelledError:
+                    raise
+                except Exception as exc:
+                    cat, _, _ = classify_error(exc)
+                    logger.exception("Unexpected error during candidate selection")
+                    update_job_status(
+                        job_id=job_id,
+                        status="failed",
+                        stage="Candidate selection failed",
+                        message=f"Candidate selection failed: {exc}",
+                        metadata=metadata,
+                        transcript_summary=summary,
+                        error_code="SELECTION_FAILED",
+                        error_message=str(exc),
+                        error_action="Check transcript segments and requested durations.",
+                        last_error_category=cat.value,
+                    )
+                    return
 
             cancellation_registry.check_cancelled(job_id)
 
@@ -409,6 +498,9 @@ def process_job_pipeline(job_id: str, file_path: Path):
 
             cancellation_registry.check_cancelled(job_id)
 
+            # Clean incomplete temporary files without deleting valid checkpoints
+            CheckpointManager.clean_incomplete_temporary_outputs(job_dir)
+
             # Stage 7: Processing Complete
             total_elapsed = round(time.monotonic() - start_time, 1)
             update_job_status(
@@ -425,40 +517,41 @@ def process_job_pipeline(job_id: str, file_path: Path):
                 elapsed_seconds=total_elapsed,
                 actual_device=actual_device,
                 actual_compute_type=actual_compute,
+                last_checkpoint="completed",
             )
 
             if project_id:
                 sync_project_json(project_id)
 
         except JobCancelledError:
-            raise
+            logger.info("Job %s was cancelled by user.", job_id)
+            cleanup_job_workspace(job_id)
+            update_job_status(
+                job_id=job_id,
+                status="cancelled",
+                stage="Cancelled",
+                message="Processing was cancelled by user request.",
+                progress=None,
+                eta_seconds=None,
+                last_error_category=ErrorCategory.CANCELLATION.value,
+            )
         except Exception as exc:
-            logger.exception("Unexpected error during candidate selection")
+            cat, _, _ = classify_error(exc)
+            logger.exception("Unexpected error in job pipeline: %s", exc)
             update_job_status(
                 job_id=job_id,
                 status="failed",
-                stage="Candidate selection failed",
-                message=f"Candidate selection failed: {exc}",
-                metadata=metadata,
-                transcript_summary=summary,
-                error_code="SELECTION_FAILED",
+                stage="Processing failed",
+                message=f"Pipeline error: {exc}",
+                error_code="PIPELINE_ERROR",
                 error_message=str(exc),
-                error_action="Check transcript segments and requested durations.",
+                error_action="Review logs or retry the job.",
+                last_error_category=cat.value,
             )
-
-    except JobCancelledError:
-        logger.info("Job %s was cancelled by user.", job_id)
-        update_job_status(
-            job_id=job_id,
-            status="cancelled",
-            stage="Cancelled",
-            message="Processing was cancelled by user request.",
-            progress=None,
-            eta_seconds=None,
-        )
     finally:
         eta_tracker.clear(job_id)
         cancellation_registry.clear_job(job_id)
+        pipeline_lock.release()
 
 
 def process_url_import_job(job_id: str, url: str):
@@ -469,13 +562,18 @@ def process_url_import_job(job_id: str, url: str):
     3. Update job record with ingested file metadata.
     4. Seamlessly run validation, transcription, and candidate selection.
     """
-    start_time = time.monotonic()
-    source_dir = get_job_source_dir(job_id)
-    job_record = get_job(job_id) or {}
-    project_id = job_record.get("project_id")
-    target_clip_count = int(job_record.get("target_clip_count") or 3)
+    pipeline_lock = get_job_pipeline_lock(job_id)
+    if not pipeline_lock.acquire(blocking=False):
+        logger.warning("Pipeline lock already held for import job %s; preventing duplicate execution.", job_id)
+        return
 
     try:
+        start_time = time.monotonic()
+        source_dir = get_job_source_dir(job_id)
+        job_record = get_job(job_id) or {}
+        project_id = job_record.get("project_id")
+        target_clip_count = int(job_record.get("target_clip_count") or 3)
+
         cancellation_registry.check_cancelled(job_id)
 
         from app.ingestion.registry import registry
@@ -593,6 +691,9 @@ def process_url_import_job(job_id: str, url: str):
             file_size_bytes=result.file_size_bytes,
         )
 
+        # Release import lock before entering pipeline so pipeline lock can be acquired
+        pipeline_lock.release()
+
         # Proceed into the existing media processing pipeline with canonical path
         process_job_pipeline(job_id, central_dest)
 
@@ -605,9 +706,15 @@ def process_url_import_job(job_id: str, url: str):
             message="Media download was cancelled by user request.",
             progress=None,
             eta_seconds=None,
+            last_error_category=ErrorCategory.CANCELLATION.value,
         )
         cleanup_job_workspace(job_id)
+        try:
+            pipeline_lock.release()
+        except RuntimeError:
+            pass
     except Exception as exc:
+        cat, _, _ = classify_error(exc)
         err_code = getattr(exc, "code", "DOWNLOAD_FAILED")
         err_msg = getattr(exc, "message", str(exc))
         err_action = getattr(
@@ -624,7 +731,12 @@ def process_url_import_job(job_id: str, url: str):
             error_code=err_code,
             error_message=err_msg,
             error_action=err_action,
+            last_error_category=cat.value,
         )
         cleanup_job_workspace(job_id)
+        try:
+            pipeline_lock.release()
+        except RuntimeError:
+            pass
     finally:
         cancellation_registry.clear_job(job_id)
