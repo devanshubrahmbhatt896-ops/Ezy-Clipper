@@ -3,41 +3,41 @@
    ========================================================================== */
 
 :root {
-  --ed-bg-root: #0b0d11;
-  --ed-bg-surface: #12151b;
-  --ed-bg-panel: #171b23;
-  --ed-bg-elevated: #1e232d;
-  --ed-bg-hover: #262c38;
-  --ed-bg-active: #313847;
+  --ed-bg-root: #07080C;
+  --ed-bg-surface: #0E1016;
+  --ed-bg-panel: rgba(22, 25, 35, 0.7);
+  --ed-bg-elevated: rgba(22, 25, 35, 0.9);
+  --ed-bg-hover: rgba(255, 255, 255, 0.06);
+  --ed-bg-active: rgba(139, 124, 255, 0.16);
 
-  --ed-border: #252b37;
-  --ed-border-subtle: #1c212b;
-  --ed-border-focus: #8b5cf6;
+  --ed-border: rgba(255, 255, 255, 0.07);
+  --ed-border-subtle: rgba(255, 255, 255, 0.05);
+  --ed-border-focus: #8B7CFF;
 
-  --ed-text-primary: #f8fafc;
-  --ed-text-secondary: #94a3b8;
-  --ed-text-muted: #64748b;
+  --ed-text-primary: #F4F5F9;
+  --ed-text-secondary: #9AA0B4;
+  --ed-text-muted: #62687F;
   --ed-text-disabled: #475569;
 
-  --ed-accent: #8b5cf6;
-  --ed-accent-hover: #a78bfa;
-  --ed-accent-glow: rgba(139, 92, 246, 0.25);
-  --ed-cyan: #06b6d4;
-  --ed-cyan-glow: rgba(6, 182, 212, 0.25);
-  --ed-emerald: #10b981;
-  --ed-amber: #f59e0b;
-  --ed-rose: #f43f5e;
+  --ed-accent: #8B7CFF;
+  --ed-accent-hover: #A78BFA;
+  --ed-accent-glow: rgba(139, 124, 255, 0.35);
+  --ed-cyan: #3DE0FF;
+  --ed-cyan-glow: rgba(61, 224, 255, 0.35);
+  --ed-emerald: #4DF0B0;
+  --ed-amber: #FFC86B;
+  --ed-rose: #FF6B7A;
 
-  --ed-track-video: #3b82f6;
-  --ed-track-audio: #10b981;
-  --ed-track-text: #ec4899;
+  --ed-track-video: #8B7CFF;
+  --ed-track-audio: #3DE0FF;
+  --ed-track-text: #FF5CC8;
 
-  --ed-radius-sm: 4px;
-  --ed-radius-md: 6px;
-  --ed-radius-lg: 10px;
+  --ed-radius-sm: 6px;
+  --ed-radius-md: 10px;
+  --ed-radius-lg: 14px;
   --ed-radius-full: 9999px;
 
-  --ed-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --ed-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 }
 
 /* Base Editor Fullscreen Container */
@@ -528,4 +528,26 @@
 .media-asset-meta {
   font-size: 10px;
   color: var(--ed-text-muted);
+}
+
+/* Responsive Compact Desktop (1366 x 768) Protection */
+@media (max-height: 820px) {
+  .modern-editor-workspace {
+    grid-template-columns: 260px 1fr 280px;
+  }
+  .modern-timeline-container {
+    height: clamp(210px, 34vh, 260px);
+  }
+  .timeline-track-header {
+    height: 44px;
+  }
+  .modern-editor-header {
+    height: 42px;
+  }
+}
+
+@media (max-width: 1400px) {
+  .modern-editor-workspace {
+    grid-template-columns: 270px 1fr 290px;
+  }
 }

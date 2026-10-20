@@ -16,6 +16,7 @@ import {
   saveEditorProject,
   deleteEditorProject,
   fetchCampaignPresets,
+  fetchProject,
 } from '../../lib/api';
 
 const MAX_HISTORY = 50;
@@ -72,7 +73,37 @@ export default function ModernVideoEditor({
       try {
         let proj;
         if (initialProjectId) {
-          proj = await fetchEditorProject(initialProjectId);
+          try {
+            proj = await fetchEditorProject(initialProjectId);
+          } catch (fetchErr) {
+            // If direct editor fetch failed and initialProjectId starts with 'proj_', check clipping project
+            if (typeof initialProjectId === 'string' && initialProjectId.startsWith('proj_')) {
+              try {
+                const clippingProj = await fetchProject(initialProjectId);
+                if (clippingProj) {
+                  const editorList = await fetchEditorProjects();
+                  const existing = (editorList || []).find(
+                    (p) => p.name === clippingProj.name || p.parent_job_id === initialProjectId
+                  );
+                  if (existing) {
+                    proj = await fetchEditorProject(existing.project_id);
+                  } else {
+                    proj = await createEditorProject({
+                      name: clippingProj.name || 'Project Editor',
+                      aspectRatio: clippingProj.default_aspect_ratio || '9:16',
+                      parentJobId: initialProjectId,
+                    });
+                  }
+                } else {
+                  throw fetchErr;
+                }
+              } catch {
+                throw fetchErr;
+              }
+            } else {
+              throw fetchErr;
+            }
+          }
         } else {
           const list = await fetchEditorProjects();
           if (list && list.length > 0) {
@@ -584,13 +615,91 @@ export default function ModernVideoEditor({
 
   if (error || !project) {
     return (
-      <div className="modern-editor-root" style={{ alignItems: 'center', justifyContent: 'center' }}>
-        <div style={{ color: 'var(--ed-rose)', fontSize: '14px', marginBottom: '12px' }}>
-          {error || 'Failed to load project.'}
+      <div className="modern-editor-root" style={{ alignItems: 'center', justifyContent: 'center', padding: '24px' }}>
+        <div
+          style={{
+            maxWidth: '520px',
+            width: '100%',
+            padding: '32px 28px',
+            borderRadius: '24px',
+            border: '1px solid rgba(255, 107, 122, 0.35)',
+            backgroundColor: 'rgba(22, 25, 35, 0.85)',
+            boxShadow: '0 8px 32px rgba(0, 0, 0, 0.5)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            textAlign: 'center',
+            gap: '16px',
+          }}
+        >
+          <div
+            style={{
+              width: '56px',
+              height: '56px',
+              borderRadius: '16px',
+              backgroundColor: 'rgba(255, 107, 122, 0.12)',
+              border: '1px solid rgba(255, 107, 122, 0.25)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '30px', color: 'var(--ag-coral, #FF6B7A)' }}>
+              movie_off
+            </span>
+          </div>
+
+          <div>
+            <h2
+              style={{
+                margin: '0 0 8px 0',
+                fontSize: '20px',
+                fontWeight: 700,
+                color: 'var(--ag-text-primary, #F4F5F9)',
+              }}
+            >
+              Editor Project Not Found
+            </h2>
+            <p style={{ margin: 0, fontSize: '13px', color: 'var(--ag-text-secondary, #9AA0B4)', lineHeight: 1.5 }}>
+              {error || `The requested project '${initialProjectId}' could not be located in the editor catalog.`}
+            </p>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', justifyContent: 'center', marginTop: '8px' }}>
+            <button
+              type="button"
+              className="ed-btn ed-btn-primary"
+              onClick={onExitEditor}
+              style={{ padding: '8px 18px', fontSize: '13px' }}
+            >
+              Return to Projects Hub
+            </button>
+            <button
+              type="button"
+              className="ed-btn ed-btn-ghost"
+              onClick={async () => {
+                try {
+                  const list = await fetchEditorProjects();
+                  setAllProjects(list || []);
+                  setShowSwitcherModal(true);
+                } catch {
+                  setShowSwitcherModal(true);
+                }
+              }}
+              style={{ padding: '8px 18px', fontSize: '13px' }}
+            >
+              Browse Projects
+            </button>
+            <button
+              type="button"
+              className="ed-btn ed-btn-ghost"
+              onClick={() => setShowNewModal(true)}
+              style={{ padding: '8px 18px', fontSize: '13px' }}
+            >
+              Create New Project
+            </button>
+          </div>
         </div>
-        <button className="ed-btn ed-btn-primary" onClick={onExitEditor}>
-          Back to Dashboard
-        </button>
       </div>
     );
   }
@@ -840,7 +949,7 @@ export default function ModernVideoEditor({
                   style={{
                     padding: '10px',
                     borderRadius: 'var(--ed-radius-md)',
-                    backgroundColor: p.project_id === project.project_id ? 'var(--ed-bg-hover)' : 'var(--ed-bg-panel)',
+                    backgroundColor: p.project_id === project?.project_id ? 'var(--ed-bg-hover)' : 'var(--ed-bg-panel)',
                     border: '1px solid var(--ed-border)',
                     marginBottom: '8px',
                     cursor: 'pointer',
@@ -856,7 +965,7 @@ export default function ModernVideoEditor({
                       {p.aspect_ratio} • {(p.clips || []).length} clips
                     </div>
                   </div>
-                  {p.project_id === project.project_id && (
+                  {p.project_id === project?.project_id && (
                     <span style={{ fontSize: '11px', color: 'var(--ed-cyan)' }}>Current</span>
                   )}
                 </div>
