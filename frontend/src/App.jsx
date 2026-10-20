@@ -16,9 +16,12 @@ import {
   fetchSystemCapabilities,
   refreshSystemCapabilities,
   fetchProjects,
+  fetchProject,
   createProject,
   updateProject,
   deleteProject,
+  fetchEditorProjects,
+  createEditorProject,
   openStorageFolder,
   fetchThumbnailStatus,
   setCustomThumbnail,
@@ -32,10 +35,30 @@ import {
   updateClipMetadata,
   reselectCandidates,
   importAIClipToEditor,
+  startEditorRender,
+  fetchEditorRenderStatus,
+  fetchEditorRenders,
+  cancelEditorRender,
+  retryEditorRender,
+  getEditorRenderDownloadUrl,
 } from './lib/api';
 import { TimelineTrimmer } from './components/TimelineTrimmer';
 import CUDASetupModal from './components/CUDASetupModal';
 import VideoEditor from './components/editor/VideoEditor';
+import NavigationRail from './components/NavigationRail';
+import ApplicationHeader from './components/ApplicationHeader';
+import ProjectsWorkspace from './components/screens/ProjectsWorkspace';
+import ClipCreationWorkspace from './components/screens/ClipCreationWorkspace';
+import GenerationResultsWorkspace from './components/screens/GenerationResultsWorkspace';
+import EditorWorkspace from './components/screens/EditorWorkspace';
+import CaptionStudioWorkspace from './components/screens/CaptionStudioWorkspace';
+import ExportSettingsWorkspace from './components/screens/ExportSettingsWorkspace';
+import ProcessingWorkspace from './components/screens/ProcessingWorkspace';
+import SettingsWorkspace from './components/screens/SettingsWorkspace';
+import AmbientAurora from './components/aurora/AmbientAurora';
+import CommandPalette from './components/aurora/CommandPalette';
+import SplashOnboardingModal from './components/aurora/SplashOnboardingModal';
+import './components/screens/screens.css';
 import './App.css';
 
 
@@ -139,10 +162,57 @@ function getStageStepIndex(status) {
 }
 
 function App() {
-  // Navigation tabs
-  const [activeTab, setActiveTab] = useState('new'); // 'new' | 'projects' | 'settings' | 'editor'
+  // Navigation tabs — 6 Workspaces Architecture
+  const [activeTab, setActiveTab] = useState('projects'); // 'projects' | 'create' | 'generation' | 'editor' | 'captions' | 'export'
   const [editorProjectId, setEditorProjectId] = useState(null);
   const [openingInEditor, setOpeningInEditor] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [editorRenders, setEditorRenders] = useState([]);
+  const [activeEditorRender, setActiveEditorRender] = useState(null);
+  const [isExportRendering, setIsExportRendering] = useState(false);
+
+  // Aurora Glass Global Modals & Appearance State
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(() => {
+    return localStorage.getItem('ezy_clipper_onboarded') !== 'true';
+  });
+  const [appearanceSettings, setAppearanceSettings] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ezy_clipper_appearance');
+      return saved ? JSON.parse(saved) : { reduceMotion: false, threeDQuality: 'balanced', accentColor: '#8B7CFF' };
+    } catch {
+      return { reduceMotion: false, threeDQuality: 'balanced', accentColor: '#8B7CFF' };
+    }
+  });
+
+  const handleUpdateAppearance = (newSettings) => {
+    const safeSettings = {
+      reduceMotion: Boolean(newSettings?.reduceMotion),
+      threeDQuality: newSettings?.threeDQuality || 'balanced',
+      accentColor: newSettings?.accentColor || '#8B7CFF',
+      ...(newSettings && typeof newSettings === 'object' ? newSettings : {}),
+    };
+    setAppearanceSettings(safeSettings);
+    try {
+      localStorage.setItem('ezy_clipper_appearance', JSON.stringify(safeSettings));
+    } catch (e) {
+      console.warn('Could not save appearance settings:', e);
+    }
+  };
+
+  const updateAppearanceSettings = handleUpdateAppearance;
+
+  // Global Ctrl+K / Cmd+K listener
+  useEffect(() => {
+    const handleGlobalKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        setShowCommandPalette((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, []);
 
   // Settings & Configuration
   const [selectedDuration, setSelectedDuration] = useState(30);
@@ -383,6 +453,10 @@ function App() {
     }
   }, []);
 
+  const executeStorageCleanup = useCallback(async (dryRun = false) => {
+    return await handleStorageCleanupAction(dryRun);
+  }, [handleStorageCleanupAction]);
+
   // Initial Load: Health, Hardware & Projects
   useEffect(() => {
     let active = true;
@@ -471,6 +545,22 @@ function App() {
     };
   }, [urlInput]);
 
+  // Explicit YouTube URL Inspection Trigger
+  const handleInspectYoutube = useCallback(async () => {
+    const trimmed = (urlInput || '').trim();
+    if (!trimmed) return;
+    setYtLoading(true);
+    setYtError(null);
+    try {
+      const meta = await inspectYouTubeUrl({ url: trimmed });
+      setYtMeta(meta);
+    } catch (err) {
+      setYtError(err?.message || 'Could not inspect YouTube URL');
+    } finally {
+      setYtLoading(false);
+    }
+  }, [urlInput]);
+
   // Elapsed Timer Effect
   useEffect(() => {
     const isJobActive =
@@ -550,7 +640,7 @@ function App() {
     };
   }, [activeJobId, jobStatus?.status, refreshProjects]);
 
-  // File Validation
+  // File Validation — Local disk space required for transcoding
   const validateAndSetFile = (file) => {
     setClientError(null);
     setJobError(null);
@@ -660,6 +750,7 @@ function App() {
 
       setUploadProgress(100);
       setActiveJobId(resp.job_id);
+      setActiveTab('processing');
     } catch (err) {
       setJobError({
         code: err.code || 'UPLOAD_FAILED',
@@ -717,6 +808,7 @@ function App() {
       });
 
       setActiveJobId(resp.job_id);
+      setActiveTab('processing');
     } catch (err) {
       setJobError({
         code: err.code || 'IMPORT_FAILED',
@@ -759,6 +851,9 @@ function App() {
       executeUrlJob(proj);
     }
   };
+
+  // Feature: Start Clipping Trigger (Screen 2)
+  const handleStartClipping = handleProcessClick;
 
   // Feature 3: Job Cancellation
   const handleRequestCancel = () => {
@@ -1094,8 +1189,9 @@ function App() {
     }
   };
 
-  const handleOpenInEditor = async (cand) => {
-    if (!activeJobId || !cand || openingInEditor) return;
+  const handleOpenInEditor = async (candOrId) => {
+    if (!activeJobId || !candOrId || openingInEditor) return;
+    const clipId = typeof candOrId === 'string' ? candOrId : (candOrId.candidate_id || candOrId.clip_id);
     setOpeningInEditor(true);
     // Unmount the preview modal and its HTML5 <video> player first to release any open file handles on Windows
     if (previewModalClip) {
@@ -1104,7 +1200,7 @@ function App() {
     try {
       const resp = await importAIClipToEditor({
         jobId: activeJobId,
-        clipId: cand.candidate_id,
+        clipId: clipId,
         addToTimeline: true,
       });
       if (resp?.project) {
@@ -1115,6 +1211,130 @@ function App() {
       alert(`Could not open clip in editor: ${err.message}`);
     } finally {
       setOpeningInEditor(false);
+    }
+  };
+
+  const handleOpenProjectInEditor = useCallback(async (projId) => {
+    if (!projId) return;
+
+    if (typeof projId === 'string' && projId.startsWith('edproj_')) {
+      setEditorProjectId(projId);
+      setActiveTab('editor');
+      return;
+    }
+
+    try {
+      const clippingProj = (projects || []).find((p) => p.project_id === projId) || await fetchProject(projId);
+      if (clippingProj) {
+        const editorList = await fetchEditorProjects();
+        const existingEditor = (editorList || []).find(
+          (ep) => ep.name === clippingProj.name || ep.parent_job_id === projId
+        );
+        if (existingEditor) {
+          setEditorProjectId(existingEditor.project_id);
+          setActiveTab('editor');
+          return;
+        }
+
+        const newEditorProj = await createEditorProject({
+          name: clippingProj.name || 'Project Editor',
+          aspectRatio: clippingProj.default_aspect_ratio || '9:16',
+          parentJobId: projId,
+        });
+
+        if (newEditorProj?.project_id) {
+          setEditorProjectId(newEditorProj.project_id);
+          setActiveTab('editor');
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn('Could not bridge clipping project to editor project:', err);
+    }
+
+    setEditorProjectId(projId);
+    setActiveTab('editor');
+  }, [projects]);
+
+  const handleSaveTranscriptSegments = async (updatedSegments) => {
+    if (!activeJobId) return;
+    setTranscriptSaveLoading(true);
+    setTranscriptSaveError(null);
+    try {
+      await updateTranscript(activeJobId, updatedSegments);
+      setEditedSegments(updatedSegments);
+      setIsTranscriptDirty(false);
+      setTranscriptSaveSuccess('Transcript saved successfully.');
+    } catch (err) {
+      setTranscriptSaveError(err.message || 'Failed to update transcript.');
+    } finally {
+      setTranscriptSaveLoading(false);
+    }
+  };
+
+  const handleRerenderWithCaptions = async () => {
+    const cand = candidatesData?.candidates?.[0];
+    const clipId = cand ? (cand.candidate_id || cand.clip_id) : 'default';
+    if (!activeJobId) return;
+    setRerenderLoading(clipId);
+    try {
+      await rerenderClip(activeJobId, clipId, {
+        burn_captions: true,
+        caption_style: selectedCaptionStyle,
+      });
+    } catch (err) {
+      console.error('Failed to rerender clip captions:', err);
+    } finally {
+      setRerenderLoading(null);
+    }
+  };
+
+  const handleStartExportRender = async (exportOpts) => {
+    const projId = activeProject?.project_id || editorProjectId;
+    if (!projId) return;
+    setIsExportRendering(true);
+    try {
+      const renderResp = await startEditorRender(projId, {
+        aspect_ratio: exportOpts.aspectRatio,
+        fps: Number(exportOpts.fps) || 30,
+        quality: exportOpts.quality,
+        encoder: exportOpts.encoder,
+        burn_captions: exportOpts.burnCaptions,
+      });
+      setActiveEditorRender(renderResp);
+      const list = await fetchEditorRenders(projId);
+      setEditorRenders(list || []);
+    } catch (err) {
+      console.error('Failed to start render:', err);
+    } finally {
+      setIsExportRendering(false);
+    }
+  };
+
+  const handleCancelExportRender = async (renderId) => {
+    const projId = activeProject?.project_id || editorProjectId;
+    if (!projId || !renderId) return;
+    try {
+      await cancelEditorRender(projId, renderId);
+      const list = await fetchEditorRenders(projId);
+      setEditorRenders(list || []);
+      if (activeEditorRender?.render_id === renderId) {
+        setActiveEditorRender(null);
+      }
+    } catch (err) {
+      console.error('Failed to cancel render:', err);
+    }
+  };
+
+  const handleRetryExportRender = async (renderId) => {
+    const projId = activeProject?.project_id || editorProjectId;
+    if (!projId || !renderId) return;
+    try {
+      await retryEditorRender(projId, renderId);
+      const list = await fetchEditorRenders(projId);
+      setEditorRenders(list || []);
+    } catch (err) {
+      console.error('Failed to retry render:', err);
     }
   };
 
@@ -1378,2278 +1598,242 @@ function App() {
   const currentStepIndex = getStageStepIndex(jobStatus?.status);
 
   return (
-    <div className="app-container">
-      {/* 1. FIXED LEFT SIDEBAR */}
-      <aside className="app-sidebar" aria-label="Sidebar Navigation">
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          {/* Logo & Brand Header */}
-          <div className="brand-section">
-            <img src={STITCH_LOGO_URL} alt="Ezy-Clipper Logo" className="brand-logo-img" />
-            <div className="brand-title-group">
-              <h1>Ezy-Clipper</h1>
-              <span
-                className="brand-version-badge"
-                onClick={() => setShowAboutModal(true)}
-                style={{ cursor: 'pointer' }}
-                title="View About & System Diagnostics"
-              >
-                v0.2.0-mvp
-              </span>
-            </div>
-          </div>
-
-          {/* Navigation Tools */}
-          <div className="nav-section">
-            <span className="nav-section-label">Workspace Tools</span>
-            <nav className="nav-links">
-              <button
-                type="button"
-                className={`nav-item ${activeTab === 'new' ? 'active' : ''}`}
-                onClick={() => setActiveTab('new')}
-              >
-                <span className="material-symbols-outlined">movie_edit</span>
-                <span>Create Clips</span>
-              </button>
-              <button
-                type="button"
-                className={`nav-item ${activeTab === 'editor' ? 'active' : ''}`}
-                onClick={() => setActiveTab('editor')}
-              >
-                <span className="material-symbols-outlined">video_settings</span>
-                <span>Video Editor</span>
-              </button>
-              <button
-                type="button"
-                className={`nav-item ${activeTab === 'projects' ? 'active' : ''}`}
-                onClick={() => setActiveTab('projects')}
-              >
-
-                <span className="material-symbols-outlined">folder_open</span>
-                <span>My Projects ({Array.isArray(projects) ? projects.length : 0})</span>
-              </button>
-              <button
-                type="button"
-                className={`nav-item ${activeTab === 'settings' ? 'active' : ''}`}
-                onClick={() => {
-                  setActiveTab('settings');
-                  loadStorageStats();
-                }}
-              >
-                <span className="material-symbols-outlined">settings</span>
-                <span>Settings & Storage</span>
-              </button>
-              <button
-                type="button"
-                className={`nav-item ${showAboutModal ? 'active' : ''}`}
-                onClick={() => {
-                  setShowAboutModal(true);
-                  loadStorageStats();
-                }}
-              >
-                <span className="material-symbols-outlined">info</span>
-                <span>About & Diagnostics</span>
-              </button>
-            </nav>
-          </div>
-        </div>
-
-        {/* Local Engine Telemetry Card (Bottom Sidebar) */}
-        <div className="local-engine-card">
-          <div className="local-engine-header">
-            <div className="local-engine-status">
-              <span className="engine-dot-wrapper">
-                <span className="engine-dot-ping" />
-                <span className="engine-dot-core" />
-              </span>
-              <span className="engine-title">LOCAL ENGINE</span>
-            </div>
-            <span className="engine-badge-active">ACTIVE</span>
-          </div>
-
-          <p className="engine-desc">
-            100% On-Device • {hardwareInfo?.cuda_available ? 'NVIDIA CUDA Acceleration' : 'CPU Inference'} • Zero Cloud Upload
-          </p>
-
-          <div className="engine-details-list">
-            <div className="engine-detail-row">
-              <span>Backend API</span>
-              <span className={`engine-detail-val ${healthStatus ? 'pass' : 'fail'}`}>
-                {healthStatus ? '127.0.0.1:8000' : 'Offline'}
-              </span>
-            </div>
-            <div className="engine-detail-row">
-              <span>Whisper Engine</span>
-              <span className="engine-detail-val pass">
-                {hardwareInfo?.transcription_model || 'faster-whisper'} ({hardwareInfo?.cuda_available ? 'CUDA fp16' : 'CPU int8'})
-              </span>
-            </div>
-            <div className="engine-detail-row">
-              <span>Hardware</span>
-              <span className="engine-detail-val pass">
-                {hardwareInfo?.detected_device ? hardwareInfo.detected_device.split(' ')[0] : 'CPU'}
-              </span>
-            </div>
-            <div className="engine-detail-row">
-              <span>FFmpeg</span>
-              <span className={`engine-detail-val ${healthStatus?.ffmpeg_available ? 'pass' : 'fail'}`}>
-                {healthStatus?.ffmpeg_available ? 'Ready' : 'Missing'}
-              </span>
-            </div>
-            <div className="engine-detail-row">
-              <span>NVENC Render</span>
-              <span className={`engine-detail-val ${systemCapabilities?.nvenc?.status === 'available' ? 'pass' : 'warn'}`}>
-                {systemCapabilities?.nvenc?.status === 'available' ? 'Verified (h264_nvenc)' : 'CPU (libx264)'}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className="btn-sidebar-refresh"
-            onClick={checkHealth}
-            disabled={healthLoading || capabilitiesLoading}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>sync</span>
-            <span>{healthLoading || capabilitiesLoading ? 'Checking...' : 'Re-check Status'}</span>
-          </button>
-        </div>
-      </aside>
-
-      {/* 2. FIXED TOP HEADER */}
-      <header className="app-header">
-        <div className="header-left">
-          <div className="header-project-chip" title="Current active workspace project">
-            <span className="material-symbols-outlined">folder</span>
-            <span className="header-project-title">
-              {activeProject ? activeProject.name : 'No Project Selected'}
-            </span>
-            <span className="active-project-pill" style={{ marginLeft: '4px' }}>
-              {activeProject?.project_id || 'unlinked'}
-            </span>
-          </div>
-
-          <div className="header-telemetry-pill">
-            <span className="telemetry-indicator-dot" />
-            <span>Mode: {hardwarePreference.toUpperCase()}</span>
-          </div>
-
-          {/* Capability Diagnostic Badge */}
-          {systemCapabilities && (
-            <div
-              className={`header-capability-pill cap-${
-                systemCapabilities.overall_status === 'gpu_ready'
-                  ? 'ready'
-                  : systemCapabilities.overall_status === 'partial_gpu'
-                  ? 'partial'
-                  : systemCapabilities.overall_status === 'cpu_fallback'
-                  ? 'cpu'
-                  : 'error'
-              }`}
-              title={`${systemCapabilities.summary}\n• GPU: ${systemCapabilities.gpu?.gpu_name || 'None'} (${systemCapabilities.gpu?.status})\n• NVENC: ${systemCapabilities.nvenc?.status} (${systemCapabilities.nvenc?.encoder_name})\n• Whisper: ${systemCapabilities.transcription?.active_device?.toUpperCase()} (${systemCapabilities.transcription?.active_compute_type})\n• Last Checked: ${systemCapabilities.checked_at ? new Date(systemCapabilities.checked_at).toLocaleTimeString() : 'N/A'}`}
-            >
-              <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>
-                {systemCapabilities.overall_status === 'gpu_ready'
-                  ? 'bolt'
-                  : systemCapabilities.overall_status === 'partial_gpu'
-                  ? 'memory'
-                  : systemCapabilities.overall_status === 'cpu_fallback'
-                  ? 'developer_board'
-                  : 'warning'}
-              </span>
-              <span>
-                {systemCapabilities.overall_status === 'gpu_ready'
-                  ? 'GPU Ready'
-                  : systemCapabilities.overall_status === 'partial_gpu'
-                  ? 'Partial GPU'
-                  : systemCapabilities.overall_status === 'cpu_fallback'
-                  ? 'CPU Fallback'
-                  : 'Degraded'}
-              </span>
-              <button
-                type="button"
-                className={`btn-cap-refresh ${capabilitiesLoading ? 'spinning' : ''}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  refreshCapabilities(true);
-                }}
-                title="Re-run Capability Diagnostic Audit"
-                aria-label="Refresh Capabilities"
-                disabled={capabilitiesLoading}
-              >
-                <span className="material-symbols-outlined" style={{ fontSize: '12px' }}>refresh</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div className="header-right">
-          <button
-            type="button"
-            className="btn-header-export"
-            onClick={() => handleOpenStorageFolder('downloads')}
-            title="Open Dedicated Downloads Folder in Explorer"
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>download_for_offline</span>
-            <span>Downloads Folder</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn-header-icon"
-            onClick={() => setActiveTab('settings')}
-            title="System Settings"
-            aria-label="System Settings"
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>tune</span>
-          </button>
-
-          <div className="header-avatar" title="Local Workstation User">
-            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>person</span>
-          </div>
-        </div>
-      </header>
-
-      {/* 3. MAIN WORKSPACE VIEW */}
-      <main className="main-wrapper">
-        <div className="canvas-container">
-          {/* Ambient Lighting */}
-          <div className="ambient-glow-violet" />
-          <div className="ambient-glow-emerald" />
-
-          {/* TAB 1: CREATE CLIPS */}
-          {activeTab === 'new' && (
-            <div className="tab-view active" key="tab-new">
-              {/* Feature 9: Active Project Status Bar */}
-              <div className="active-project-bar">
-                <div className="active-project-info">
-                  <span className="active-project-pill">Active Project</span>
-                  <span className="active-project-title">
-                    {activeProject ? activeProject.name : 'No Project Active — Create or Select Below'}
-                  </span>
-                  {activeProject && (
-                    <span className="active-project-meta">
-                      ID: {activeProject.project_id} • Hardware: {(activeProject.hardware_preference || 'auto').toUpperCase()}
-                    </span>
-                  )}
-                </div>
-
-                <div className="active-project-actions">
-                  {Array.isArray(projects) && projects.length > 1 && (
-                    <button
-                      type="button"
-                      className="btn-project-action"
-                      onClick={() => setShowSelectProjectModal(true)}
-                      disabled={isFormLocked}
-                    >
-                      <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>swap_horiz</span>
-                      <span>Switch Project</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-project-action"
-                    onClick={() => {
-                      setNewProjectName('');
-                      setNewProjectHardware(hardwarePreference);
-                      setShowNewProjectModal(true);
-                    }}
-                    disabled={isFormLocked}
-                  >
-                    <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>add</span>
-                    <span>New Project</span>
-                  </button>
-                  {activeProject && (
-                    <button
-                      type="button"
-                      className="btn-project-action"
-                      onClick={() => handleOpenStorageFolder('project', activeProject.project_id)}
-                      title="Open project storage directory in Windows Explorer"
-                    >
-                      <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>folder_open</span>
-                      <span>Open Folder</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* HERO SECTION */}
-              <section className="hero-section">
-                <div className="hero-telemetry-row">
-                  <div className="hero-engine-pill">
-                    <span className="engine-dot-wrapper">
-                      <span className="engine-dot-ping" />
-                      <span className="engine-dot-core" />
-                    </span>
-                    <span className="hero-engine-label">Local Inference Engine</span>
-                    <span className="hero-engine-divider">•</span>
-                    <span className="hero-engine-tag">
-                      {hardwareInfo?.cuda_available ? 'NVIDIA GPU Acceleration' : 'CPU Optimized'}
-                    </span>
-                    <span className="hero-engine-divider">•</span>
-                    <span className="hero-engine-tag">Zero Cloud Egress</span>
-                  </div>
-
-                  <div className="hero-vram-box">
-                    <span className="material-symbols-outlined" style={{ color: 'var(--color-success)', fontSize: '16px' }}>
-                      bolt
-                    </span>
-                    <span>
-                      {hardwareInfo?.detected_device || 'Intel/AMD CPU'}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="hero-content-row">
-                  <div className="hero-text-group">
-                    <h1 className="hero-title">
-                      Turn long videos into <span className="hero-highlight">standout clips</span>.
-                    </h1>
-                    <p className="hero-subtitle">
-                      Automatic highlight detection, word-synced animated captions, and multi-format MP4 export. Runs 100% locally on your machine.
-                    </p>
-                  </div>
-
-                  <div className="hero-stat-card">
-                    <div className="hero-stat-item">
-                      <span className="hero-stat-label">Throughput</span>
-                      <span className="hero-stat-value">
-                        {hardwareInfo?.cuda_available ? '4.8x Real-Time' : '1.8x Real-Time'}
-                      </span>
-                    </div>
-                    <div className="hero-stat-divider" />
-                    <div className="hero-stat-item">
-                      <span className="hero-stat-label">Privacy Mode</span>
-                      <span className="hero-stat-value" style={{ color: 'var(--color-success-dim)' }}>
-                        100% On-Device
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </section>
-
-              {/* TWO-COLUMN SOURCE & CONFIGURATION GRID */}
-              <section className="control-grid">
-                {/* LEFT COLUMN: SOURCE WORKSPACE (7 cols) */}
-                <div className="tactile-card">
-                  <div className="card-top-bar">
-                    <div className="source-mode-switcher" role="tablist">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={sourceType === 'upload'}
-                        className={`btn-source-tab ${sourceType === 'upload' ? 'active' : ''}`}
-                        onClick={() => { if (!isFormLocked) setSourceType('upload'); }}
-                        disabled={isFormLocked}
-                      >
-                        <span className="material-symbols-outlined">upload_file</span>
-                        <span>Upload Video</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={sourceType === 'url'}
-                        className={`btn-source-tab ${sourceType === 'url' ? 'active' : ''}`}
-                        onClick={() => { if (!isFormLocked) setSourceType('url'); }}
-                        disabled={isFormLocked}
-                      >
-                        <span className="material-symbols-outlined">link</span>
-                        <span>Import from URL</span>
-                      </button>
-                    </div>
-
-                    <span className="card-tag-label">
-                      MAX 1000MB • LOCAL STORAGE
-                    </span>
-                  </div>
-
-                  {/* Upload Dropzone */}
-                  {sourceType === 'upload' && (
-                    <div
-                      className={`upload-dropzone-tactile ${selectedFile ? 'has-file' : ''}`}
-                      onDragOver={handleDragOver}
-                      onDragLeave={handleDragLeave}
-                      onDrop={handleDrop}
-                      onClick={() => !isFormLocked && fileInputRef.current?.click()}
-                    >
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept=".mp4,.mov,.webm,.mkv"
-                        style={{ display: 'none' }}
-                        onChange={handleFileInputChange}
-                        disabled={isFormLocked}
-                      />
-
-                      {selectedFile ? (
-                        <div className="dropzone-file-selected-box">
-                          <span className="material-symbols-outlined" style={{ fontSize: '36px', color: 'var(--accent-primary)' }}>
-                            check_circle
-                          </span>
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            <span style={{ fontWeight: 600, fontSize: '15px' }}>{selectedFile.name}</span>
-                            <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                              {formatBytes(selectedFile.size)} • Click or drop another file to replace
-                            </span>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="dropzone-empty-box">
-                          <div className="dropzone-icon-circle">
-                            <span className="material-symbols-outlined" style={{ fontSize: '28px', color: 'var(--accent-primary)' }}>
-                              cloud_upload
-                            </span>
-                          </div>
-                          <span style={{ fontWeight: 600, fontSize: '15px', color: 'var(--text-primary)' }}>
-                            Drop video here, or <span style={{ color: 'var(--accent-hover)', textDecoration: 'underline' }}>browse</span>
-                          </span>
-                          <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                            Supports MP4, MOV, WEBM, MKV • Local disk space required
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* URL Input Form */}
-                  {sourceType === 'url' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                      <div className="sunken-field-box">
-                        <span className="material-symbols-outlined" style={{ color: 'var(--outline)', fontSize: '20px' }}>
-                          link
-                        </span>
-                        <input
-                          type="url"
-                          className="sunken-input"
-                          placeholder="Paste YouTube video or direct MP4 URL..."
-                          value={urlInput}
-                          onChange={(e) => setUrlInput(e.target.value)}
-                          disabled={isFormLocked}
-                        />
-                        {urlInput && (
-                          <button
-                            type="button"
-                            className="btn-clear-input"
-                            onClick={() => setUrlInput('')}
-                            disabled={isFormLocked}
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>close</span>
-                          </button>
-                        )}
-                      </div>
-
-                      {/* YouTube Card Metadata */}
-                      {isYt && (
-                        <div className="yt-inspect-box">
-                          {ytLoading && (
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text-secondary)', fontSize: '13px' }}>
-                              <span className="material-symbols-outlined spin" style={{ fontSize: '18px' }}>sync</span>
-                              <span>Probing video metadata...</span>
-                            </div>
-                          )}
-
-                          {ytError && (
-                            <div style={{ color: 'var(--color-error)', fontSize: '13px' }}>
-                              ⚠️ {ytError}
-                            </div>
-                          )}
-
-                          {ytMeta && (
-                            <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-                              {ytMeta.thumbnail_url && (
-                                <img
-                                  src={ytMeta.thumbnail_url}
-                                  alt="YouTube Thumbnail"
-                                  style={{ width: '80px', height: '48px', objectFit: 'cover', borderRadius: '4px' }}
-                                />
-                              )}
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                <span style={{ fontWeight: 600, fontSize: '13px', color: 'var(--text-primary)' }}>
-                                  {ytMeta.title}
-                                </span>
-                                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                                  {ytMeta.author_name || 'YouTube Creator'}
-                                </span>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Notice about centralized download */}
-                      {urlInput.trim() && (
-                        <div className="direct-url-note-box">
-                          <span className="material-symbols-outlined" style={{ color: 'var(--color-success)', fontSize: '18px' }}>
-                            save_alt
-                          </span>
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)' }}>
-                              Centralized Storage Ingestion
-                            </span>
-                            <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                              Acquired videos will be safely stored under: Videos\Ezy-Clipper\Downloaded videos\
-                            </span>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Error Banners */}
-                  {clientError && (
-                    <div className="error-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '12px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px', marginTop: '12px' }}>
-                      <strong>{clientError.code || 'Notice'}:</strong> {clientError.message}
-                      {clientError.action && <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--text-secondary)' }}>{clientError.action}</div>}
-                    </div>
-                  )}
-
-                  {jobError && (
-                    <div className="error-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '12px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px', marginTop: '12px' }}>
-                      <strong>{jobError.code || 'Job Error'}:</strong> {jobError.message}
-                      {jobError.action && <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--text-secondary)' }}>{jobError.action}</div>}
-                    </div>
-                  )}
-                </div>
-
-                {/* RIGHT COLUMN: CLIP CONFIGURATION (5 cols) */}
-                <div className="tactile-card">
-                  <div className="card-top-bar">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>tune</span>
-                      <h2 style={{ fontSize: '16px', fontWeight: 600 }}>Clip Configuration</h2>
-                    </div>
-                    <span className="card-tag-label" style={{ color: 'var(--accent-primary)' }}>
-                      PRESET: STUDIO SHORT-FORM
-                    </span>
-                  </div>
-
-                  {/* Feature 1: User-Selectable Clip Count */}
-                  <div className="config-group">
-                    <div className="config-label-row">
-                      <span className="config-label">Clips to Generate</span>
-                      <span className="config-val-pill">{targetClipCount} Clips Target</span>
-                    </div>
-                    <div className="clip-count-grid">
-                      {CLIP_PRESETS.map((preset) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          className={`btn-count-chip ${!isCustomClipCount && targetClipCount === preset ? 'active' : ''}`}
-                          onClick={() => handleClipCountPreset(preset)}
-                          disabled={isFormLocked}
-                        >
-                          {preset} clips
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        className={`btn-count-chip ${isCustomClipCount ? 'active' : ''}`}
-                        onClick={() => setIsCustomClipCount(true)}
-                        disabled={isFormLocked}
-                      >
-                        Custom
-                      </button>
-                      {isCustomClipCount && (
-                        <input
-                          type="number"
-                          min="1"
-                          max="30"
-                          className="custom-count-input"
-                          value={customClipCountInput}
-                          onChange={handleCustomClipCountChange}
-                          disabled={isFormLocked}
-                          title="Enter number of clips (1 to 30)"
-                        />
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Target Clip Duration */}
-                  <div className="config-group">
-                    <div className="config-label-row">
-                      <span className="config-label">Target Clip Duration</span>
-                      <span className="config-val-pill">{selectedDuration}s Target</span>
-                    </div>
-                    <div className="duration-selector-row">
-                      {DURATIONS.map((dur) => (
-                        <button
-                          key={dur}
-                          type="button"
-                          className={`btn-duration-chip ${selectedDuration === dur ? 'active' : ''}`}
-                          onClick={() => setSelectedDuration(dur)}
-                          disabled={isFormLocked}
-                        >
-                          {dur}s
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Framing Ratio */}
-                  <div className="config-group">
-                    <span className="config-label">Framing Ratio</span>
-                    <div className="ratio-grid-tactile">
-                      {RATIOS.map((ratio) => (
-                        <button
-                          key={ratio.id}
-                          type="button"
-                          className={`ratio-card-tactile ${selectedRatio === ratio.id ? 'active' : ''}`}
-                          onClick={() => setSelectedRatio(ratio.id)}
-                          disabled={isFormLocked}
-                        >
-                          <span className="material-symbols-outlined">{ratio.icon}</span>
-                          <span className="ratio-title-txt">{ratio.label}</span>
-                          <span className="ratio-sub-txt">{ratio.desc}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Smart Vertical Reframing */}
-                  <div className="config-group" style={{ marginTop: '2px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '18px', color: smartFraming ? 'var(--color-primary, #6366f1)' : '#94a3b8' }}>
-                          center_focus_strong
-                        </span>
-                        <span className="config-label" style={{ marginBottom: 0 }}>Smart Subject Reframing</span>
-                      </div>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: '500', color: smartFraming ? 'var(--color-primary, #6366f1)' : '#94a3b8' }}>
-                        <input
-                          type="checkbox"
-                          checked={smartFraming}
-                          onChange={(e) => setSmartFraming(e.target.checked)}
-                          disabled={isFormLocked}
-                          style={{ cursor: 'pointer', accentColor: 'var(--color-primary, #6366f1)' }}
-                        />
-                        <span>{smartFraming ? 'Enabled' : 'Disabled'}</span>
-                      </label>
-                    </div>
-                    <p style={{ margin: 0, fontSize: '12px', color: 'var(--color-text-muted, #94a3b8)', lineHeight: 1.4 }}>
-                      Detects speaker / visual subject and dynamically centers vertical (9:16) & square (1:1) crops with smooth motion.
-                    </p>
-                  </div>
-
-                  {/* Dynamic Captions */}
-                  <div className="config-group">
-                    <div className="config-label-row">
-                      <span className="config-label">Dynamic Captions</span>
-                      <span className="config-val-pill" style={{ color: 'var(--color-success)' }}>Word-Synced Pop</span>
-                    </div>
-                    <div className="caption-chips-row">
-                      {CAPTION_STYLES.map((style) => (
-                        <button
-                          key={style}
-                          type="button"
-                          className={`btn-caption-pill ${selectedCaptionStyle === style ? 'active' : ''}`}
-                          onClick={() => setSelectedCaptionStyle(style)}
-                          disabled={isFormLocked}
-                        >
-                          {style}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Feature 6: Hardware Preference */}
-                  <div className="config-group">
-                    <div className="config-label-row">
-                      <span className="config-label">Inference Hardware</span>
-                      <span className="config-val-pill">{hardwarePreference.toUpperCase()}</span>
-                    </div>
-                    <div className="hardware-selector-row">
-                      {HARDWARE_MODES.map((mode) => (
-                        <button
-                          key={mode.id}
-                          type="button"
-                          className={`btn-hardware-pill ${hardwarePreference === mode.id ? 'active' : ''}`}
-                          onClick={() => setHardwarePreference(mode.id)}
-                          disabled={isFormLocked}
-                        >
-                          <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>
-                            {mode.id === 'gpu' ? 'memory' : mode.id === 'cpu' ? 'developer_board' : 'auto_mode'}
-                          </span>
-                          <span>{mode.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                    <div className="hardware-detected-note">
-                      <span className="material-symbols-outlined" style={{ fontSize: '13px', color: hardwarePreference === 'gpu' && !hardwareInfo?.cuda_available ? 'var(--color-danger, #ef4444)' : hardwareInfo?.cuda_available ? 'var(--color-success)' : 'var(--outline)' }}>
-                        {hardwarePreference === 'gpu' && !hardwareInfo?.cuda_available ? 'warning' : hardwareInfo?.cuda_available ? 'check_circle' : 'info'}
-                      </span>
-                      <span>
-                        {hardwarePreference === 'gpu' && !hardwareInfo?.cuda_available
-                          ? 'CUDA runtime (cublas64_12.dll) not detected. Explicit GPU selection will fail; use CPU or Auto.'
-                          : hardwareInfo?.cuda_available
-                          ? `GPU Available: ${hardwareInfo.detected_device} (CTranslate2 float16)`
-                          : 'CPU int8 mode active (safe & reliable on all Windows hardware).'}
-                      </span>
-                    </div>
-
-                    {hardwareInfo?.gpu_detected && !hardwareInfo?.cuda_available && (
-                      <div className="cuda-setup-trigger-box" style={{
-                        marginTop: '10px',
-                        padding: '10px 12px',
-                        background: 'rgba(56, 189, 248, 0.06)',
-                        border: '1px solid rgba(56, 189, 248, 0.2)',
-                        borderRadius: '8px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '10px',
-                      }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span className="material-symbols-outlined" style={{ color: '#38bdf8', fontSize: '18px' }}>bolt</span>
-                          <div style={{ fontSize: '12px', lineHeight: '1.4' }}>
-                            <strong style={{ color: '#f1f5f9' }}>{hardwareInfo.gpu_name || 'NVIDIA GPU'} Detected</strong>
-                            <span style={{ color: 'var(--text-secondary)', display: 'block' }}>
-                              CUDA 12 runtime is missing. Set up official cuBLAS for faster processing.
-                            </span>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn-brand-primary"
-                          style={{ padding: '6px 12px', fontSize: '11px', whiteSpace: 'nowrap' }}
-                          onClick={() => setShowCUDASetupModal(true)}
-                        >
-                          Set up GPU
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Custom AI Directive */}
-                  <div className="config-group">
-                    <label htmlFor="ai-directive-input" className="config-label">
-                      Custom AI Directive (Optional)
-                    </label>
-                    <div className="sunken-field-box">
-                      <textarea
-                        id="ai-directive-input"
-                        className="sunken-textarea"
-                        placeholder="e.g. Find the most surprising moments, funny anecdotes, and high-energy statements."
-                        value={instructions}
-                        onChange={(e) => setInstructions(e.target.value)}
-                        disabled={isFormLocked}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Primary CTA Button */}
-                  <button
-                    type="button"
-                    className="btn-generate-ai"
-                    onClick={handleProcessClick}
-                    disabled={
-                      isFormLocked ||
-                      (sourceType === 'upload' && !selectedFile) ||
-                      (sourceType === 'url' && !urlInput.trim() && !selectedFile)
-                    }
-                  >
-                    <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>
-                      {isFormLocked ? 'sync' : 'bolt'}
-                    </span>
-                    <span>
-                      {isFormLocked
-                        ? isCancelling
-                          ? 'Cancellation requested…'
-                          : 'Processing on Device...'
-                        : sourceType === 'upload'
-                        ? selectedFile
-                          ? `Generate ${targetClipCount} Clips with Local AI`
-                          : 'Select Video File to Begin'
-                        : isYt
-                        ? `Generate ${targetClipCount} Clips from YouTube`
-                        : `Import & Generate ${targetClipCount} Clips`}
-                    </span>
-                    <span className="cta-est-pill">
-                      {targetClipCount} clips target
-                    </span>
-                  </button>
-                </div>
-              </section>
-
-              {/* Feature 2 & 3: REALISTIC PROCESSING ETA & PIPELINE STATUS */}
-              {(isUploading || activeJobId || jobStatus) && (
-                <section className="eta-panel-card">
-                  <div className="eta-panel-header">
-                    <div className="eta-status-badge">
-                      <span className="pipeline-pulse-dot" />
-                      <span>
-                        {isCancelling
-                          ? 'Cancellation requested…'
-                          : jobStatus?.status === 'cancelled'
-                          ? 'Processing Cancelled'
-                          : jobStatus?.status === 'completed'
-                          ? 'Processing Complete'
-                          : jobStatus?.status === 'failed'
-                          ? 'Processing Failed'
-                          : isUploading
-                          ? 'Transferring media to project workspace'
-                          : jobStatus?.message || 'Processing video pipeline'}
-                      </span>
-                      {(jobStatus?.status === 'recovering' || jobStatus?.status === 'retrying' || (jobStatus?.attempt_count && jobStatus.attempt_count > 1)) && (
-                        <span style={{
-                          marginLeft: '8px',
-                          padding: '2px 8px',
-                          borderRadius: '10px',
-                          fontSize: '11px',
-                          fontWeight: 600,
-                          backgroundColor: 'rgba(234, 179, 8, 0.2)',
-                          color: '#eab308',
-                          border: '1px solid rgba(234, 179, 8, 0.4)',
-                        }}>
-                          Self-Healing (Attempt {jobStatus.attempt_count || 1})
-                        </span>
-                      )}
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      {/* Cancel Button (Feature 3) */}
-                      {isJobRunning && (
-                        <button
-                          type="button"
-                          className="btn-cancel-job"
-                          onClick={handleRequestCancel}
-                          disabled={isCancelling}
-                        >
-                          <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>cancel</span>
-                          <span>{isCancelling ? 'Cancelling…' : 'Cancel Job'}</span>
-                        </button>
-                      )}
-
-                      {/* Retry Button if failed or cancelled */}
-                      {(jobStatus?.status === 'failed' || jobStatus?.status === 'cancelled') && (
-                        <button
-                          type="button"
-                          className="btn-fetch-stream"
-                          onClick={handleProcessClick}
-                        >
-                          <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>replay</span>
-                          <span>Retry Job</span>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className="btn-file-subtle"
-                        onClick={handleReset}
-                      >
-                        Reset
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* ETA Metrics Row (Feature 2) */}
-                  <div className="eta-metrics-row">
-                    <div className="eta-metric-box">
-                      <span className="eta-metric-label">Elapsed Time</span>
-                      <span className="eta-metric-value">{formatTimeOnly(elapsedTimer)}</span>
-                    </div>
-
-                    <div className="eta-metric-box">
-                      <span className="eta-metric-label">Estimated Remaining</span>
-                      <span className="eta-metric-value" style={{ color: 'var(--accent-hover)' }}>
-                        {jobStatus?.status === 'completed'
-                          ? '00:00'
-                          : jobStatus?.status === 'cancelled'
-                          ? 'Cancelled'
-                          : jobStatus?.eta_seconds != null && jobStatus.eta_seconds > 0
-                          ? `~${Math.round(jobStatus.eta_seconds)}s`
-                          : isJobRunning
-                          ? 'Calculating estimate…'
-                          : '--'}
-                      </span>
-                    </div>
-
-                    <div className="eta-metric-box">
-                      <span className="eta-metric-label">Clips Progress</span>
-                      <span className="eta-metric-value">
-                        {jobStatus?.completed_clips_count || candidatesData?.candidates?.length || 0} / {jobStatus?.target_clip_count || targetClipCount}
-                      </span>
-                    </div>
-
-                    <div className="eta-metric-box">
-                      <span className="eta-metric-label">Hardware Device</span>
-                      <span className="eta-metric-value" style={{ fontSize: '13px', color: 'var(--color-success-dim)' }}>
-                        {jobStatus?.actual_device
-                          ? `${jobStatus.actual_device.split(' ')[0]} (${jobStatus.actual_compute_type || 'auto'})`
-                          : hardwareInfo?.cuda_available && hardwarePreference !== 'cpu'
-                          ? 'CUDA GPU'
-                          : 'CPU'}
-                      </span>
-                    </div>
-
-                    <div className="eta-metric-box">
-                      <span className="eta-metric-label">Overall Progress</span>
-                      <span className="eta-metric-value">
-                        {isUploading ? `${uploadProgress}%` : `${Math.round(jobStatus?.progress_percent || 0)}%`}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Overall Progress Bar */}
-                  <div className="progress-track" style={{ height: '8px', background: 'var(--surface-high)' }}>
-                    <div
-                      className="progress-fill"
-                      style={{
-                        width: isUploading
-                          ? `${uploadProgress}%`
-                          : jobStatus?.status === 'completed'
-                          ? '100%'
-                          : `${Math.min(Math.round(jobStatus?.progress_percent || 0), 100)}%`,
-                        background:
-                          jobStatus?.status === 'cancelled'
-                            ? 'var(--color-error)'
-                            : jobStatus?.status === 'completed'
-                            ? 'var(--color-success)'
-                            : 'var(--accent-primary)',
-                      }}
-                    />
-                  </div>
-
-                  {/* 7 Pipeline Stages Visualizer (Feature 2) */}
-                  <div className="pipeline-seven-stages">
-                    {PIPELINE_STAGES.map((stg) => {
-                      const isComplete = currentStepIndex > stg.step || jobStatus?.status === 'completed';
-                      const isActive = currentStepIndex === stg.step && jobStatus?.status !== 'completed' && jobStatus?.status !== 'cancelled';
-                      const isCancelled = jobStatus?.status === 'cancelled' && currentStepIndex === stg.step;
-
-                      return (
-                        <div
-                          key={stg.key}
-                          className={`pipeline-stage-cell ${isComplete ? 'completed' : ''} ${isActive ? 'active' : ''} ${isCancelled ? 'cancelled' : ''}`}
-                        >
-                          <span className="stage-step-num">Step {stg.step}</span>
-                          <span className="stage-step-label">{stg.label}</span>
-                          <span style={{ fontSize: '9px', color: 'var(--outline)' }}>
-                            {isComplete ? 'Done' : isActive ? 'Running…' : isCancelled ? 'Stopped' : 'Pending'}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Explanation note when fewer clips generated (Feature 1) */}
-                  {jobStatus?.status === 'completed' && (
-                    <div style={{ background: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '10px 14px', borderRadius: '8px', fontSize: '13px' }}>
-                      <strong>Job Summary:</strong>{' '}
-                      {jobStatus.completed_clips_count || candidatesData?.candidates?.length || 0} of {jobStatus.target_clip_count || targetClipCount} requested clips generated.
-                      {candidatesData?.explanation && (
-                        <span style={{ display: 'block', marginTop: '4px', color: 'var(--text-secondary)', fontSize: '12px' }}>
-                          Note: {candidatesData.explanation}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Cancelled Banner */}
-                  {jobStatus?.status === 'cancelled' && (
-                    <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '10px 14px', borderRadius: '8px', color: 'var(--color-error)', fontSize: '13px' }}>
-                      <strong>Job Cancelled:</strong> {jobStatus.cancellation_reason || 'Job execution was halted by user.'} Source media preserved.
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {/* 4. CANDIDATE CLIPS WORKSPACE */}
-              {candidatesData?.candidates && candidatesData.candidates.length > 0 && (
-                <section className="clips-workspace-section">
-                  <div className="clips-workspace-header">
-                    <div className="clips-title-group">
-                      <h2>Your Generated Clips ({candidatesData.candidates.length} of {targetClipCount} Requested)</h2>
-                      <p>
-                        Rendered with actual keyframe thumbnails extracted from local MP4 exports.
-                      </p>
-                    </div>
-
-                    <div className="clips-filter-pills">
-                      <button
-                        type="button"
-                        className={`btn-filter-pill ${selectedDurationFilter === 'all' ? 'active' : ''}`}
-                        onClick={() => setSelectedDurationFilter('all')}
-                      >
-                        All Clips ({candidatesData.candidates.length})
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn-filter-pill ${selectedDurationFilter === '30s' ? 'active' : ''}`}
-                        onClick={() => setSelectedDurationFilter('30s')}
-                      >
-                        Duration: {selectedDuration}s
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn-filter-pill ${selectedDurationFilter === '90+' ? 'active' : ''}`}
-                        onClick={() => setSelectedDurationFilter('90+')}
-                      >
-                        Score: 90+
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-fetch-stream"
-                        style={{ marginLeft: '8px', padding: '6px 14px', fontSize: '12.5px' }}
-                        onClick={openTranscriptEditor}
-                        title="Search and edit transcript speech tokens & re-render captions"
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>subtitles</span>
-                        <span>Edit Transcript & Captions</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn-export-package"
-                        style={{ marginLeft: '8px' }}
-                        onClick={handleDownloadExportPackage}
-                        disabled={exportPackageLoading}
-                        title="Download ZIP package containing all MP4 clips, SRT/VTT subtitles, thumbnails, transcript, and manifest"
-                      >
-                        {exportPackageLoading ? (
-                          <>
-                            <div className="spinner-subtle" />
-                            <span>Packaging ZIP...</span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>archive</span>
-                            <span>Download All Assets (ZIP)</span>
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn-export-package"
-                        style={{ marginLeft: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
-                        onClick={() => {
-                          setReselectCount(jobStatus?.candidates?.length || 4);
-                          setShowReselectModal(true);
-                        }}
-                        disabled={reselectLoading}
-                        title="Re-analyze and select highlights with custom target count or updated instructions without re-transcribing"
-                      >
-                        {reselectLoading ? (
-                          <>
-                            <div className="spinner-subtle" />
-                            <span>Re-analyzing...</span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="material-symbols-outlined" style={{ fontSize: '16px', color: 'var(--accent-primary)' }}>auto_awesome</span>
-                            <span>Re-select Clips</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-
-                  {exportPackageError && (
-                    <div className="trimmer-error-box" style={{ margin: '8px 0' }}>
-                      <span className="material-symbols-outlined">error</span>
-                      <span>{exportPackageError}</span>
-                    </div>
-                  )}
-
-                  {/* Feature 4: Actual Frame Thumbnails Grid */}
-                  <div className="clips-grid">
-                    {filteredCandidates.map((cand, idx) => {
-                      const score100 = Math.round(cand.score * 100);
-                      const tagLabel = cand.custom_title ? 'CUSTOMIZED' : idx === 0 ? 'TOP HIGHLIGHT' : idx === 1 ? 'STRONG CADENCE' : 'KEY MOMENT';
-                      const heuristicIcon = idx === 0 ? '⭐' : idx === 1 ? '💡' : '🎯';
-                      const actualThumbnailUrl = activeJobId
-                        ? getClipThumbnailUrl(activeJobId, cand.candidate_id, thumbnailVersion[cand.candidate_id])
-                        : null;
-                      const displayTitle = cand.custom_title || cand.suggested_title || `Clip #${idx + 1}`;
-                      const hashtags = (cand.custom_hashtags && cand.custom_hashtags.length > 0)
-                        ? cand.custom_hashtags
-                        : (cand.suggested_hashtags || []);
-
-                      return (
-                        <div key={cand.candidate_id} className="clip-card-3d">
-                          {/* 9:16 Aspect Preview Frame */}
-                          <div className="clip-preview-frame">
-                            <img
-                              src={actualThumbnailUrl || NEUTRAL_THUMBNAIL_PLACEHOLDER}
-                              alt={`Clip ${cand.candidate_id}`}
-                              className="clip-preview-img"
-                              onError={(e) => {
-                                e.currentTarget.onerror = null;
-                                e.currentTarget.src = NEUTRAL_THUMBNAIL_PLACEHOLDER;
-                              }}
-                            />
-                            <div className="clip-gradient-overlay" />
-
-                            {/* Top Badges */}
-                            <div className="clip-preview-top-row">
-                              <div className="clip-score-badge" title="Heuristic Quality Score (0-100)">
-                                <span className="score-dot" />
-                                <span className="score-val">{score100}/100</span>
-                                <span className="score-tag-pill">{tagLabel}</span>
-                              </div>
-                              <span className="clip-ratio-tag">{cand.aspect_ratio || selectedRatio}</span>
-                            </div>
-
-                            {/* Floating Dynamic Caption */}
-                            <div className="clip-caption-float">
-                              <div className="caption-pill-bubble">
-                                <span className="caption-word-highlight">
-                                  "{cand.transcript_excerpt.slice(0, 32)}
-                                </span>
-                                <span>..."</span>
-                              </div>
-                            </div>
-
-                            {/* Timecode & Play Overlay */}
-                            <div className="clip-preview-bottom-row">
-                              <span className="clip-timecode-chip">
-                                {formatTimeOnly(cand.start_seconds)} – {formatTimeOnly(cand.end_seconds)} ({cand.duration_seconds.toFixed(0)}s)
-                              </span>
-                              <button
-                                type="button"
-                                className="btn-play-preview-circle"
-                                onClick={() => handleOpenPreview(cand)}
-                                title="Open Live Video Preview"
-                              >
-                                <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>play_arrow</span>
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Card Content Body */}
-                          <div className="clip-card-body">
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                              {/* Title & Platform header */}
-                              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px' }}>
-                                <h4 style={{ margin: 0, fontSize: '13px', fontWeight: '600', color: 'var(--text-primary)', lineHeight: 1.3 }}>
-                                  {displayTitle}
-                                </h4>
-                                {(cand.custom_target_platform || cand.target_platform) && (
-                                  <span
-                                    style={{
-                                      fontSize: '10px',
-                                      fontWeight: '600',
-                                      textTransform: 'uppercase',
-                                      padding: '2px 6px',
-                                      borderRadius: '4px',
-                                      background: 'rgba(255, 255, 255, 0.08)',
-                                      color: 'var(--text-secondary)',
-                                      whiteSpace: 'nowrap',
-                                    }}
-                                  >
-                                    {(cand.custom_target_platform || cand.target_platform).replace('_', ' ')}
-                                  </span>
-                                )}
-                              </div>
-
-                              {/* Speech Boundary & Framing Quality Badges */}
-                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
-                                {cand.speech_boundary_quality === 'truncation_risk' ? (
-                                  <span
-                                    style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '4px',
-                                      fontSize: '11px',
-                                      fontWeight: '600',
-                                      padding: '2px 8px',
-                                      borderRadius: '6px',
-                                      backgroundColor: 'rgba(245, 158, 11, 0.15)',
-                                      color: '#f59e0b',
-                                      border: '1px solid rgba(245, 158, 11, 0.3)',
-                                    }}
-                                    title={cand.speech_boundary_warning || 'Potential speech cutoff near boundary'}
-                                  >
-                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>warning</span>
-                                    <span>{cand.speech_boundary_warning || 'Potential Abrupt Speech Cut'}</span>
-                                  </span>
-                                ) : cand.speech_boundary_quality === 'adjusted' ? (
-                                  <span
-                                    style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '4px',
-                                      fontSize: '11px',
-                                      fontWeight: '500',
-                                      padding: '2px 8px',
-                                      borderRadius: '6px',
-                                      backgroundColor: 'rgba(20, 184, 166, 0.12)',
-                                      color: '#14b8a6',
-                                      border: '1px solid rgba(20, 184, 166, 0.25)',
-                                    }}
-                                    title="Boundaries snapped to complete spoken words without chopping syllables"
-                                  >
-                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>content_cut</span>
-                                    <span>Snapped to Complete Word</span>
-                                  </span>
-                                ) : (
-                                  <span
-                                    style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '4px',
-                                      fontSize: '11px',
-                                      fontWeight: '500',
-                                      padding: '2px 8px',
-                                      borderRadius: '6px',
-                                      backgroundColor: 'rgba(34, 197, 94, 0.12)',
-                                      color: '#22c55e',
-                                      border: '1px solid rgba(34, 197, 94, 0.25)',
-                                    }}
-                                  >
-                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>check_circle</span>
-                                    <span>Clean Speech Boundary</span>
-                                  </span>
-                                )}
-
-                                {cand.smart_framing !== false && (
-                                  <span
-                                    style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '4px',
-                                      fontSize: '11px',
-                                      fontWeight: '500',
-                                      padding: '2px 8px',
-                                      borderRadius: '6px',
-                                      backgroundColor: 'rgba(99, 102, 241, 0.12)',
-                                      color: '#818cf8',
-                                      border: '1px solid rgba(99, 102, 241, 0.25)',
-                                    }}
-                                  >
-                                    <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>center_focus_strong</span>
-                                    <span>Smart Subject Centered</span>
-                                  </span>
-                                )}
-                              </div>
-
-                              {/* Phase 5: Score Breakdown Metrics */}
-                              {cand.score_breakdown && (
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
-                                  <span className="breakdown-tag" title="Opening hook & prompt strength">
-                                    Hook {Math.round(cand.score_breakdown.hook * 100)}%
-                                  </span>
-                                  <span className="breakdown-tag" title="Standalone context understandability">
-                                    Context {Math.round(cand.score_breakdown.context * 100)}%
-                                  </span>
-                                  <span className="breakdown-tag" title="Sentence & conclusion completion">
-                                    End {Math.round(cand.score_breakdown.conclusion * 100)}%
-                                  </span>
-                                  <span className="breakdown-tag" title="Speech cadence and density">
-                                    Cadence {Math.round(cand.score_breakdown.cadence * 100)}%
-                                  </span>
-                                </div>
-                              )}
-
-                              {/* Phase 5: Context Warnings */}
-                              {cand.context_warnings && cand.context_warnings.length > 0 && (
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
-                                  {cand.context_warnings.map((cw, cIdx) => (
-                                    <span
-                                      key={cIdx}
-                                      style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '3px',
-                                        fontSize: '10px',
-                                        fontWeight: '500',
-                                        padding: '2px 6px',
-                                        borderRadius: '4px',
-                                        backgroundColor: 'rgba(239, 68, 68, 0.12)',
-                                        color: '#f87171',
-                                        border: '1px solid rgba(239, 68, 68, 0.25)',
-                                      }}
-                                      title={cw}
-                                    >
-                                      <span className="material-symbols-outlined" style={{ fontSize: '11px' }}>warning</span>
-                                      <span>{cw}</span>
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-
-                              <div className="clip-heuristic-pill">
-                                <span className="heuristic-icon">{heuristicIcon}</span>
-                                <span>
-                                  <strong>{cand.reasons?.[0]?.label || 'Retention Hook'}:</strong>{' '}
-                                  {cand.reasons?.[0]?.detail || 'Strong dynamic vocal energy and speech cadence.'}
-                                </span>
-                              </div>
-
-                              <p className="clip-transcript-snippet">
-                                "{cand.transcript_excerpt}"
-                              </p>
-
-                              {/* Phase 5: Hashtag pills */}
-                              {hashtags.length > 0 && (
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
-                                  {hashtags.slice(0, 4).map((tag, tIdx) => (
-                                    <span
-                                      key={tIdx}
-                                      style={{
-                                        fontSize: '10px',
-                                        fontWeight: '500',
-                                        color: 'var(--accent-primary)',
-                                        background: 'rgba(99, 102, 241, 0.08)',
-                                        padding: '1px 6px',
-                                        borderRadius: '4px',
-                                      }}
-                                    >
-                                      {tag.startsWith('#') ? tag : `#${tag}`}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="clip-actions-row" style={{ flexWrap: 'wrap' }}>
-                              <button
-                                type="button"
-                                className="btn-clip-preview"
-                                onClick={() => handleOpenPreview(cand)}
-                                title="Preview rendered video"
-                              >
-                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>visibility</span>
-                                <span>Preview</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                className="btn-clip-preview"
-                                onClick={() => handleOpenInEditor(cand)}
-                                disabled={openingInEditor}
-                                title="Open clip in built-in multitrack video editor"
-                              >
-                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>movie_edit</span>
-                                <span>{openingInEditor ? 'Opening...' : 'Open in Editor'}</span>
-                              </button>
-
-
-                              <button
-                                type="button"
-                                className="btn-clip-preview"
-                                onClick={openTranscriptEditor}
-                                title="Edit transcript text or words for captions"
-                              >
-                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>subtitles</span>
-                                <span>Edit Captions</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                className="btn-clip-preview"
-                                onClick={() => handleOpenThumbnailEditor(cand)}
-                                title="Seek video & select or upload custom thumbnail frame"
-                              >
-                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>image</span>
-                                <span>Edit Thumbnail</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                className="btn-clip-preview"
-                                onClick={() => handleOpenStorageFolder('clip', activeProject?.project_id, activeJobId, cand.candidate_id)}
-                                title="Open this clip's directory in Windows File Explorer"
-                              >
-                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>folder_open</span>
-                                <span>Open Folder</span>
-                              </button>
-
-                              <a
-                                href={getClipDownloadUrl(
-                                  activeJobId,
-                                  cand.candidate_id,
-                                  cand.aspect_ratio || selectedRatio,
-                                  selectedCaptionStyle.toLowerCase()
-                                )}
-                                download={`${activeJobId}_${cand.candidate_id}.mp4`}
-                                className="btn-clip-export"
-                                title="Download rendered MP4 video"
-                              >
-                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>download</span>
-                                <span>Export MP4</span>
-                              </a>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-            </div>
-          )}
-
-          {/* TAB: BUILT-IN VIDEO EDITOR (Phase 11) */}
-          {activeTab === 'editor' && (
-            <div className="tab-view active editor-tab-fullview" key="tab-editor">
-              <VideoEditor
-                initialProjectId={editorProjectId}
-                onExitEditor={() => setActiveTab('new')}
-                jobs={
-                  activeJobId && candidatesData
-                    ? [
-                        {
-                          job_id: activeJobId,
-                          original_filename: jobStatus?.original_filename,
-                          candidate_summary: {
-                            candidates: candidatesData.candidates || [],
-                          },
-                        },
-                      ]
-                    : []
-                }
-              />
-            </div>
-          )}
-
-          {/* TAB 2: MY PROJECTS (Feature 5 & 8) */}
-          {activeTab === 'projects' && (
-
-            <div className="tab-view active" key="tab-projects">
-              <div className="clips-workspace-header">
-                <div className="clips-title-group">
-                  <h2>Local Video Projects</h2>
-                  <p>Organized workspaces with project-specific media, clips, and SQLite persistence.</p>
-                </div>
-
-                <div style={{ display: 'flex', gap: '10px' }}>
-                  <button
-                    type="button"
-                    className="btn-fetch-stream"
-                    onClick={() => {
-                      setNewProjectName('');
-                      setNewProjectHardware(hardwarePreference);
-                      setShowNewProjectModal(true);
-                    }}
-                  >
-                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>add</span>
-                    <span>New Project</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-file-subtle"
-                    onClick={() => handleOpenStorageFolder('downloads')}
-                  >
-                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>folder_open</span>
-                    <span>Downloads Folder</span>
-                  </button>
-                </div>
-              </div>
-
-              {Array.isArray(projects) && projects.length > 0 ? (
-                <div className="projects-grid">
-                  {projects.map((proj) => {
-                    const isActive = activeProject?.project_id === proj.project_id;
-                    return (
-                      <div
-                        key={proj.project_id}
-                        className={`project-item-card ${isActive ? 'active-project-card' : ''}`}
-                      >
-                        <div className="project-card-header">
-                          <span className="project-card-name">{proj.name}</span>
-                          {isActive && <span className="badge-ready">ACTIVE</span>}
-                        </div>
-
-                        <div className="project-meta-table">
-                          <div>
-                            <strong>ID:</strong> <code>{proj.project_id}</code>
-                          </div>
-                          <div>
-                            <strong>Hardware:</strong> {(proj.hardware_preference || 'auto').toUpperCase()}
-                          </div>
-                          <div>
-                            <strong>Clips Count:</strong> {proj.clip_count || 0}
-                          </div>
-                          <div>
-                            <strong>Created:</strong> {proj.created_at ? new Date(proj.created_at).toLocaleDateString() : '--'}
-                          </div>
-                          <div style={{ wordBreak: 'break-all', fontSize: '11px', color: 'var(--outline)' }}>
-                            <strong>Location:</strong> {proj.folder_path || proj.project_dir || `Projects\\${proj.project_id}`}
-                          </div>
-                        </div>
-
-                        <div className="project-card-actions">
-                          {!isActive && (
-                            <button
-                              type="button"
-                              className="btn-project-action"
-                              onClick={() => {
-                                selectProject(proj);
-                                setActiveTab('new');
-                              }}
-                            >
-                              <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>check</span>
-                              <span>Set Active</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn-project-action"
-                            onClick={() => handleOpenStorageFolder('project', proj.project_id)}
-                            title="Open project folder in Windows Explorer"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>folder_open</span>
-                            <span>Explorer</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-project-action"
-                            onClick={() => handleOpenStorageFolder('sources', proj.project_id)}
-                            title="Open project sources directory"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>video_library</span>
-                            <span>Sources</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-project-action"
-                            onClick={() => handleOpenStorageFolder('clips', proj.project_id)}
-                            title="Open project clips directory"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>movie</span>
-                            <span>Clips</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-project-action"
-                            onClick={() => handleOpenStorageFolder('thumbnails', proj.project_id)}
-                            title="Open project thumbnails directory"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>image</span>
-                            <span>Thumbs</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-project-action"
-                            onClick={() => {
-                              setProjectToRename(proj);
-                              setRenameInput(proj.name);
-                              setShowRenameModal(true);
-                            }}
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>edit</span>
-                            <span>Rename</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-project-action"
-                            onClick={() => {
-                              setProjectToEdit(proj);
-                              setEditProjectName(proj.name);
-                              setEditProjectHardware(proj.hardware_preference || 'auto');
-                              setShowEditSettingsModal(true);
-                            }}
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>settings</span>
-                            <span>Settings</span>
-                          </button>
-                          {Array.isArray(projects) && projects.length > 1 && (
-                            <button
-                              type="button"
-                              className="btn-project-action danger"
-                              onClick={() => {
-                                setProjectToDelete(proj);
-                                setShowDeleteModal(true);
-                              }}
-                            >
-                              <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>delete</span>
-                              <span>Delete</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div style={{ padding: '40px', textAlign: 'center', background: 'var(--surface-low)', borderRadius: '12px', border: '1px dashed var(--border-rim)' }}>
-                  <p style={{ color: 'var(--text-secondary)' }}>No projects found. Create your first project to get started.</p>
-                  <button
-                    type="button"
-                    className="btn-fetch-stream"
-                    style={{ marginTop: '14px' }}
-                    onClick={() => {
-                      setNewProjectName('My First Video');
-                      setShowNewProjectModal(true);
-                    }}
-                  >
-                    Create New Project
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* TAB 3: SYSTEM SETTINGS */}
-          {activeTab === 'settings' && (
-            <div className="tab-view active" key="tab-settings">
-              <div className="clips-workspace-header">
-                <div className="clips-title-group">
-                  <h2>System Diagnostics & Hardware</h2>
-                  <p>Local runtime configuration, hardware inference capabilities, and storage paths.</p>
-                </div>
-              </div>
-
-              <div className="settings-grid-tactile">
-                {/* Speech Engine */}
-                <div className="settings-card-tactile">
-                  <h3 className="settings-card-title">🎙️ Speech Engine & Inference</h3>
-                  <div className="settings-row">
-                    <span>Model:</span>
-                    <span className="settings-value">{hardwareInfo?.transcription_model || 'small'}</span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Engine:</span>
-                    <span className="settings-value">faster-whisper (CTranslate2)</span>
-                  </div>
-                  <div className="settings-row">
-                    <span>CUDA Acceleration:</span>
-                    <span className={`settings-value ${hardwareInfo?.cuda_available ? 'pass' : 'fail'}`}>
-                      {hardwareInfo?.cuda_available ? 'Enabled (float16)' : 'CPU Fallback'}
-                    </span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Detected Hardware:</span>
-                    <span className="settings-value pass">{hardwareInfo?.detected_device || 'CPU'}</span>
-                  </div>
-                </div>
-
-                {/* GPU Acceleration & CUDA Dependencies */}
-                <div className="settings-card-tactile">
-                  <h3 className="settings-card-title">⚡ GPU Acceleration & CUDA 12</h3>
-                  <div className="settings-row">
-                    <span>NVIDIA GPU:</span>
-                    <span className={`settings-value ${hardwareInfo?.gpu_detected ? 'pass' : 'warn'}`}>
-                      {hardwareInfo?.gpu_name || (hardwareInfo?.gpu_detected ? 'Detected' : 'None Detected')}
-                    </span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Runtime Status:</span>
-                    <span className={`settings-value ${hardwareInfo?.cuda_available ? 'pass' : 'fail'}`}>
-                      {hardwareInfo?.cuda_available ? 'Installed & Loadable' : 'Missing cuBLAS 12'}
-                    </span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Persistent Path:</span>
-                    <span className="settings-value" style={{ fontFamily: 'var(--font-mono)' }}>data/bin/cuda/</span>
-                  </div>
-                  <div className="settings-row" style={{ marginTop: '6px' }}>
-                    <span>Action:</span>
-                    <button
-                      type="button"
-                      className="btn-file-subtle"
-                      style={{ padding: '3px 10px', fontSize: '11px', color: '#38bdf8' }}
-                      onClick={() => setShowCUDASetupModal(true)}
-                    >
-                      {hardwareInfo?.cuda_available ? '⚙️ Manage Runtime' : '⚡ Set up GPU Acceleration'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Video Processing */}
-                <div className="settings-card-tactile">
-                  <h3 className="settings-card-title">🎞️ Video Processing</h3>
-                  <div className="settings-row">
-                    <span>FFmpeg:</span>
-                    <span className={`settings-value ${healthStatus?.ffmpeg_available ? 'pass' : 'fail'}`}>
-                      {healthStatus?.ffmpeg_available ? 'Available' : 'Missing'}
-                    </span>
-                  </div>
-                  <div className="settings-row">
-                    <span>FFprobe:</span>
-                    <span className={`settings-value ${healthStatus?.ffprobe_available ? 'pass' : 'fail'}`}>
-                      {healthStatus?.ffprobe_available ? 'Available' : 'Missing'}
-                    </span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Thumbnails:</span>
-                    <span className="settings-value pass">FFmpeg Frame Extractor (Active)</span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Max Clips Limit:</span>
-                    <span className="settings-value">30 clips per job</span>
-                  </div>
-                </div>
-
-                {/* Storage & Privacy */}
-                <div className="settings-card-tactile">
-                  <h3 className="settings-card-title">💾 Storage & Privacy</h3>
-                  <div className="settings-row">
-                    <span>Database:</span>
-                    <span className="settings-value">data/clipper.db</span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Downloads Folder:</span>
-                    <span className="settings-value">Videos\Ezy-Clipper\Downloaded videos\</span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Projects Folder:</span>
-                    <span className="settings-value">Videos\Ezy-Clipper\Projects\</span>
-                  </div>
-                  <div className="settings-row">
-                    <span>Cloud Egress:</span>
-                    <span className="settings-value pass">0 bytes (100% Local)</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Phase 4: Storage Optimization & Maintenance */}
-              <div className="storage-card" style={{ marginTop: '20px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '20px' }}>
-                      cleaning_services
-                    </span>
-                    <h3 style={{ margin: 0, fontSize: '14px', fontWeight: 600 }}>Storage Utilization & Safe Maintenance</h3>
-                  </div>
-
-                  <button
-                    type="button"
-                    className="btn-file-subtle"
-                    onClick={loadStorageStats}
-                    disabled={storageLoading}
-                  >
-                    {storageLoading ? 'Refreshing...' : '🔄 Refresh Usage'}
-                  </button>
-                </div>
-
-                {storageStats ? (
-                  <>
-                    <div className="storage-metrics-grid">
-                      <div className="storage-metric-tile">
-                        <span className="label">Total App Storage</span>
-                        <span className="value">{formatBytes(storageStats.total_used_bytes)}</span>
-                      </div>
-                      <div className="storage-metric-tile">
-                        <span className="label">Volume Free</span>
-                        <span className="value" style={{ color: '#10b981' }}>{formatBytes(storageStats.volume?.free_bytes)}</span>
-                      </div>
-                      <div className="storage-metric-tile">
-                        <span className="label">Job Workspaces</span>
-                        <span className="value">{formatBytes(storageStats.breakdown?.jobs_bytes)}</span>
-                      </div>
-                      <div className="storage-metric-tile">
-                        <span className="label">Saved Projects</span>
-                        <span className="value">{formatBytes(storageStats.breakdown?.projects_bytes)}</span>
-                      </div>
-                      <div className="storage-metric-tile">
-                        <span className="label">Whisper Models</span>
-                        <span className="value">{formatBytes(storageStats.breakdown?.models_bytes)}</span>
-                      </div>
-                      <div className="storage-metric-tile">
-                        <span className="label">Temporary Files</span>
-                        <span className="value" style={{ color: storageStats.breakdown?.temp_artifacts_bytes > 0 ? '#f59e0b' : 'inherit' }}>
-                          {formatBytes(storageStats.breakdown?.temp_artifacts_bytes)} ({storageStats.counts?.temp_files || 0} files)
-                        </span>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginTop: '4px' }}>
-                      <button
-                        type="button"
-                        className="btn-clean-storage"
-                        onClick={() => handleStorageCleanupAction(true)}
-                        disabled={storageLoading}
-                        title="Calculate temporary files to delete without modifying disk"
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>search</span>
-                        <span>Inspect Storage (Dry Run)</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn-clean-storage"
-                        style={{ borderColor: 'var(--color-error)' }}
-                        onClick={() => setShowCleanupConfirmModal(true)}
-                        disabled={storageLoading}
-                        title="Safely remove temporary rendering artifacts (.tmp, .part, temp renders)"
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px', color: 'var(--color-error)' }}>delete_sweep</span>
-                        <span>Clean Temporary Files</span>
-                      </button>
-                    </div>
-
-                    {storageActionMsg && (
-                      <div className="trimmer-success-box" style={{ marginTop: '4px' }}>
-                        <span className="material-symbols-outlined">check_circle</span>
-                        <span>{storageActionMsg}</span>
-                      </div>
-                    )}
-
-                    {storageActionError && (
-                      <div className="trimmer-error-box" style={{ marginTop: '4px' }}>
-                        <span className="material-symbols-outlined">error</span>
-                        <span>{storageActionError}</span>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                    <button
-                      type="button"
-                      className="btn-fetch-stream"
-                      onClick={loadStorageStats}
-                      disabled={storageLoading}
-                    >
-                      {storageLoading ? 'Scanning disk storage...' : '📊 Load Storage Breakdown'}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', gap: '12px', marginTop: '20px' }}>
-                <button
-                  type="button"
-                  className="btn-fetch-stream"
-                  onClick={checkHealth}
-                  disabled={healthLoading}
-                >
-                  {healthLoading ? 'Checking...' : '🔄 Re-check Hardware Diagnostics'}
-                </button>
-                <button
-                  type="button"
-                  className="btn-file-subtle"
-                  onClick={() => handleOpenStorageFolder('downloads')}
-                >
-                  Open Downloads Folder
-                </button>
-                <button
-                  type="button"
-                  className="btn-file-subtle"
-                  onClick={() => handleOpenStorageFolder('projects_root')}
-                >
-                  Open Projects Folder
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </main>
-
-      {/* 5. 3D PREVIEW MODAL */}
-      {previewModalClip && (
-        <div
-          className="preview-modal-backdrop-tactile"
-          role="dialog"
-          aria-modal="true"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) handleRequestClosePreview();
+    <div
+      className="app-studio-root"
+      data-3d={appearanceSettings?.threeDQuality || 'balanced'}
+      data-motion={appearanceSettings?.reduceMotion ? 'reduced' : 'normal'}
+      style={appearanceSettings?.accentColor ? { '--ag-violet': appearanceSettings.accentColor, '--accent-primary': appearanceSettings.accentColor } : undefined}
+    >
+      {/* Aurora Ambient Cinematic Background */}
+      <AmbientAurora jobStatus={jobStatus} />
+
+      {/* Main Workbench Splitter */}
+      <div className="studio-workbench">
+        {/* Shared Left Navigation Rail */}
+        <NavigationRail
+          activeTab={activeTab}
+          onSelectTab={(tab) => {
+            setActiveTab(tab);
+            if (tab === 'export' || tab === 'settings') {
+              loadStorageStats();
+            }
           }}
-        >
-          <div className="preview-modal-dialog-tactile">
-            <header className="modal-header-tactile">
-              <div className="modal-header-left">
-                <div className="modal-icon-badge">
-                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>movie_filter</span>
-                </div>
-                <div className="modal-title-group">
-                  <h3>Clip Inspector — {previewModalClip.candidate_id}</h3>
-                  <span className="modal-subtitle-mono">
-                    {formatTimeOnly(previewModalClip.start_seconds)} – {formatTimeOnly(previewModalClip.end_seconds)} • {Math.round(previewModalClip.score * 100)} Quality Score (Heuristic)
-                  </span>
-                </div>
-              </div>
+          projectsCount={Array.isArray(projects) ? projects.length : 0}
+          activeJobId={activeJobId}
+          jobStatus={jobStatus}
+          storageStats={storageStats}
+          hardwareInfo={hardwareInfo}
+          onOpenStorageCleanup={() => setShowCleanupConfirmModal(true)}
+          onOpenCUDASetup={() => setShowCUDASetupModal(true)}
+          activeProject={activeProject}
+        />
 
-              <div className="modal-header-right">
-                <div className="modal-ratio-switcher">
-                  {['9:16', '1:1', '16:9'].map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      className={`btn-modal-ratio ${modalRatio === r ? 'active' : ''}`}
-                      onClick={() => setModalRatio(r)}
-                    >
-                      {r}
-                    </button>
-                  ))}
-                </div>
+        {/* Screen Viewport Canvas */}
+        <main className="studio-stage" role="main">
+          {/* Shared Header matching reference design */}
+          <ApplicationHeader
+            activeProject={activeProject}
+            hardwareInfo={hardwareInfo}
+            onNewProject={() => setShowNewProjectModal(true)}
+            onImportMedia={() => setActiveTab('create')}
+            onOpenSettings={() => {
+              setActiveTab('settings');
+              loadStorageStats();
+            }}
+            onOpenCommandPalette={() => setShowCommandPalette(true)}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+          />
 
-                <button
-                  type="button"
-                  className="btn-modal-close"
-                  onClick={handleRequestClosePreview}
-                  aria-label="Close Preview"
-                >
-                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>close</span>
-                </button>
-              </div>
-            </header>
+          {/* Screen 1: Projects / Creative Workspace */}
+          {activeTab === 'projects' && (
+            <ProjectsWorkspace
+              projects={projects}
+              activeProject={activeProject}
+              onSelectProject={selectProject}
+              onOpenInEditor={handleOpenProjectInEditor}
+              onCreateNewProject={() => setShowNewProjectModal(true)}
+              onOpenImport={() => setActiveTab('create')}
+              onRenameProject={(proj) => {
+                setProjectToRename(proj);
+                setRenameInput(proj.name);
+                setShowRenameModal(true);
+              }}
+              onDeleteProject={(proj) => {
+                setProjectToDelete(proj);
+                setShowDeleteModal(true);
+              }}
+              activeJobId={activeJobId}
+              jobStatus={jobStatus}
+              onCancelJob={() => setShowCancelConfirmModal(true)}
+              searchQuery={searchQuery}
+            />
+          )}
 
-            <div className="modal-body-tactile">
-              {/* Left Video Column */}
-              <div className="modal-video-column">
-                <div className={`modal-video-monitor aspect-${modalRatio.replace(':', '-')}`}>
-                  {previewVideoLoading && (
-                    <div className="video-loading-screen">
-                      <div className="video-spinner" />
-                      <span>Streaming MP4 with FFmpeg...</span>
-                    </div>
-                  )}
+          {/* Screen 2: AI Clip Creation & Setup */}
+          {(activeTab === 'create' || activeTab === 'new') && (
+            <ClipCreationWorkspace
+              selectedFile={selectedFile}
+              onFileSelect={validateAndSetFile}
+              sourceType={sourceType}
+              setSourceType={setSourceType}
+              urlInput={urlInput}
+              setUrlInput={setUrlInput}
+              ytMeta={ytMeta}
+              ytLoading={ytLoading}
+              ytError={ytError}
+              onInspectUrl={handleInspectYoutube}
+              selectedDuration={selectedDuration}
+              setSelectedDuration={setSelectedDuration}
+              selectedRatio={selectedRatio}
+              setSelectedRatio={setSelectedRatio}
+              selectedCaptionStyle={selectedCaptionStyle}
+              setSelectedCaptionStyle={setSelectedCaptionStyle}
+              smartFraming={smartFraming}
+              setSmartFraming={setSmartFraming}
+              instructions={instructions}
+              setInstructions={setInstructions}
+              targetClipCount={targetClipCount}
+              setTargetClipCount={setTargetClipCount}
+              isCustomClipCount={isCustomClipCount}
+              setIsCustomClipCount={setIsCustomClipCount}
+              customClipCountInput={customClipCountInput}
+              setCustomClipCountInput={setCustomClipCountInput}
+              hardwarePreference={hardwarePreference}
+              setHardwarePreference={setHardwarePreference}
+              hardwareInfo={hardwareInfo}
+              onStartGeneration={handleStartClipping}
+              isSubmitting={isUploading}
+              clientError={clientError}
+            />
+          )}
 
-                  {previewVideoError && (
-                    <div className="video-loading-screen" style={{ color: 'var(--color-error)' }}>
-                      <span>⚠️ {previewVideoError}</span>
-                      <button
-                        type="button"
-                        className="btn-file-subtle"
-                        style={{ marginTop: '10px' }}
-                        onClick={() => {
-                          setPreviewVideoError(null);
-                          setPreviewVideoLoading(true);
-                        }}
-                      >
-                        🔄 Retry
-                      </button>
-                    </div>
-                  )}
+          {/* Screen 2.5: Dedicated Processing Screen */}
+          {activeTab === 'processing' && (
+            <ProcessingWorkspace
+              activeJobId={activeJobId}
+              jobStatus={jobStatus}
+              jobError={jobError}
+              elapsedTimer={elapsedTimer}
+              candidatesData={candidatesData}
+              transcriptSegments={transcriptData?.segments || []}
+              onCancelJob={() => setShowCancelConfirmModal(true)}
+              onRunInBackground={() => setActiveTab('projects')}
+              onOpenResults={() => setActiveTab('generation')}
+            />
+          )}
 
-                  <video
-                    ref={previewVideoRef}
-                    key={`${activeJobId}_${previewModalClip.candidate_id}_${modalRatio}_${selectedCaptionStyle}`}
-                    className="modal-native-video"
-                    controls
-                    autoPlay
-                    playsInline
-                    poster={getClipThumbnailUrl(activeJobId, previewModalClip.candidate_id, thumbnailVersion[previewModalClip.candidate_id])}
-                    src={getClipStreamUrl(
-                      activeJobId,
-                      previewModalClip.candidate_id,
-                      modalRatio,
-                      selectedCaptionStyle.toLowerCase()
-                    )}
-                    onCanPlay={() => setPreviewVideoLoading(false)}
-                    onLoadedData={() => setPreviewVideoLoading(false)}
-                    onError={() => {
-                      setPreviewVideoLoading(false);
-                      setPreviewVideoError('Video render or streaming failed.');
-                    }}
-                  />
-                </div>
-              </div>
+          {/* Screen 3: AI Generation & Results */}
+          {activeTab === 'generation' && (
+            <GenerationResultsWorkspace
+              activeJobId={activeJobId}
+              jobStatus={jobStatus}
+              jobError={jobError}
+              onCancelJob={() => setShowCancelConfirmModal(true)}
+              elapsedTimer={elapsedTimer}
+              candidatesData={candidatesData}
+              onOpenInEditor={handleOpenInEditor}
+              onOpenThumbnailModal={(cand) => {
+                setThumbnailModalClip(cand);
+                setThumbnailTimestamp(cand.start_seconds || 0);
+              }}
+              onOpenMetadataModal={(cand) => {
+                setPreviewModalClip(cand);
+                setMetaEditTitle(cand.title || '');
+                setMetaEditDescription(cand.description || '');
+                setMetaEditHashtags((cand.hashtags || []).join(' '));
+                setMetaEditPlatform(cand.target_platform || 'generic');
+              }}
+              onOpenReselectModal={() => setShowReselectModal(true)}
+              onDownloadPackage={handleDownloadExportPackage}
+              isExportingPackage={exportPackageLoading}
+              getClipStreamUrl={getClipStreamUrl}
+              getClipDownloadUrl={getClipDownloadUrl}
+              getClipThumbnailUrl={getClipThumbnailUrl}
+              onOpenCaptions={() => setActiveTab('captions')}
+              onOpenExport={() => setActiveTab('export')}
+            />
+          )}
 
-              {/* Right Details Column */}
-              <div className="modal-inspector-column">
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                  {/* Phase 5: Quality Score & Transparent Heuristics */}
-                  <div className="inspector-card" style={{ padding: '12px', background: 'var(--bg-secondary)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '18px' }}>analytics</span>
-                        <strong style={{ fontSize: '13px' }}>AI Quality Scoring & Signals</strong>
-                      </div>
-                      <span style={{ fontSize: '12px', fontWeight: '700', color: 'var(--accent-primary)' }}>
-                        {Math.round(previewModalClip.score * 100)} / 100
-                      </span>
-                    </div>
+          {/* Screen 4: Professional Clip Editor */}
+          {activeTab === 'editor' && (
+            <EditorWorkspace
+              initialProjectId={editorProjectId}
+              onExitEditor={() => setActiveTab('projects')}
+              jobs={projects}
+            />
+          )}
 
-                    {previewModalClip.score_breakdown && (
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '6px', fontSize: '11px', marginBottom: '8px' }}>
-                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
-                          <span style={{ color: 'var(--text-secondary)' }}>Hook strength: </span>
-                          <strong>{Math.round(previewModalClip.score_breakdown.hook * 100)}%</strong>
-                        </div>
-                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
-                          <span style={{ color: 'var(--text-secondary)' }}>Context: </span>
-                          <strong>{Math.round(previewModalClip.score_breakdown.context * 100)}%</strong>
-                        </div>
-                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
-                          <span style={{ color: 'var(--text-secondary)' }}>Conclusion: </span>
-                          <strong>{Math.round(previewModalClip.score_breakdown.conclusion * 100)}%</strong>
-                        </div>
-                        <div style={{ background: 'rgba(255,255,255,0.03)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color)' }}>
-                          <span style={{ color: 'var(--text-secondary)' }}>Cadence: </span>
-                          <strong>{Math.round(previewModalClip.score_breakdown.cadence * 100)}%</strong>
-                        </div>
-                      </div>
-                    )}
+          {/* Screen 5: Dedicated Caption Studio */}
+          {activeTab === 'captions' && (
+            <CaptionStudioWorkspace
+              activeJobId={activeJobId}
+              transcriptData={transcriptData}
+              onSaveTranscript={handleSaveTranscriptSegments}
+              isSavingTranscript={transcriptSaveLoading}
+              onRerenderCaptions={handleRerenderWithCaptions}
+              isRerendering={Boolean(rerenderLoading)}
+              getClipStreamUrl={getClipStreamUrl}
+            />
+          )}
 
-                    {previewModalClip.reasons && previewModalClip.reasons.length > 0 && (
-                      <p style={{ margin: '0 0 6px 0', fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                        {previewModalClip.reasons.map(r => r.detail).join(' ')}
-                      </p>
-                    )}
+          {/* Screen 6: Export Center */}
+          {activeTab === 'export' && (
+            <ExportSettingsWorkspace
+              activeProject={activeProject}
+              hardwareInfo={hardwareInfo}
+              storageStats={storageStats}
+              renderHistory={editorRenders}
+              activeRender={activeEditorRender}
+              onStartRender={handleStartExportRender}
+              isRendering={isExportRendering}
+              onCancelRender={handleCancelExportRender}
+              onRetryRender={handleRetryExportRender}
+              onDownloadRender={(item) => window.open(getEditorRenderDownloadUrl(item.project_id, item.render_id))}
+              onOpenStorageFolder={() => openStorageFolder('output')}
+              onOpenStorageCleanup={() => setShowCleanupConfirmModal(true)}
+              onRefreshHardware={refreshHardware}
+            />
+          )}
 
-                    {previewModalClip.context_warnings && previewModalClip.context_warnings.length > 0 && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' }}>
-                        {previewModalClip.context_warnings.map((cw, idx) => (
-                          <div
-                            key={idx}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              fontSize: '11px',
-                              color: '#f87171',
-                              background: 'rgba(239, 68, 68, 0.08)',
-                              padding: '3px 8px',
-                              borderRadius: '4px',
-                              border: '1px solid rgba(239, 68, 68, 0.2)'
-                            }}
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>warning</span>
-                            <span>{cw}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+          {/* Screen 7: Settings & Storage */}
+          {activeTab === 'settings' && (
+            <SettingsWorkspace
+              hardwareInfo={hardwareInfo}
+              systemCapabilities={systemCapabilities}
+              storageStats={storageStats}
+              onCleanStorage={executeStorageCleanup}
+              storageCleaning={storageLoading}
+              onOpenCUDASetup={() => setShowCUDASetupModal(true)}
+              onReopenOnboarding={() => setShowOnboarding(true)}
+              appearanceSettings={appearanceSettings}
+              onUpdateAppearance={updateAppearanceSettings}
+            />
+          )}
+        </main>
+      </div>
 
-                  <div className="inspector-caption-header">
-                    <div className="inspector-caption-title">
-                      <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '18px' }}>
-                        subtitles
-                      </span>
-                      <span>Time-Synced Subtitles</span>
-                    </div>
-                    <span className="inspector-sync-badge">WHISPER SYNC</span>
-                  </div>
-
-                  <div className="word-tokens-list">
-                    <div className="word-token-row active">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span className="word-token-time">[{formatTimeOnly(previewModalClip.start_seconds)}]</span>
-                        <strong>"{previewModalClip.transcript_excerpt}"</strong>
-                      </div>
-                      <span className="word-token-conf">100% conf</span>
-                    </div>
-                  </div>
-
-                  {/* Phase 5: Creator Export Metadata Editor */}
-                  <div className="inspector-card" style={{ padding: '12px', background: 'var(--bg-secondary)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)', fontSize: '18px' }}>campaign</span>
-                        <strong style={{ fontSize: '13px' }}>Creator Metadata & Distribution</strong>
-                      </div>
-                      <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>ZIP Export Manifest</span>
-                    </div>
-
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                      <div>
-                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                          Clip Title:
-                        </label>
-                        <input
-                          type="text"
-                          value={metaEditTitle}
-                          onChange={(e) => {
-                            setMetaEditTitle(e.target.value);
-                            setIsMetaDirty(true);
-                          }}
-                          placeholder={previewModalClip.suggested_title || 'Enter clip title'}
-                          style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
-                        />
-                      </div>
-
-                      <div>
-                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                          Description / Hook Summary:
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={metaEditDescription}
-                          onChange={(e) => {
-                            setMetaEditDescription(e.target.value);
-                            setIsMetaDirty(true);
-                          }}
-                          placeholder={previewModalClip.suggested_description || 'Enter short description'}
-                          style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)', resize: 'vertical' }}
-                        />
-                      </div>
-
-                      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '8px' }}>
-                        <div>
-                          <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                            Hashtags:
-                          </label>
-                          <input
-                            type="text"
-                            value={metaEditHashtags}
-                            onChange={(e) => {
-                              setMetaEditHashtags(e.target.value);
-                              setIsMetaDirty(true);
-                            }}
-                            placeholder="#podcast, #highlights"
-                            style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
-                          />
-                        </div>
-
-                        <div>
-                          <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                            Platform:
-                          </label>
-                          <select
-                            value={metaEditPlatform}
-                            onChange={(e) => {
-                              setMetaEditPlatform(e.target.value);
-                              setIsMetaDirty(true);
-                            }}
-                            style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
-                          >
-                            <option value="youtube_shorts">YouTube Shorts</option>
-                            <option value="tiktok">TikTok</option>
-                            <option value="instagram_reels">Instagram Reels</option>
-                            <option value="linkedin">LinkedIn</option>
-                          </select>
-                        </div>
-                      </div>
-
-                      {metaSaveSuccess && (
-                        <div style={{ fontSize: '11px', color: '#22c55e', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>check_circle</span>
-                          <span>Metadata saved to manifest!</span>
-                        </div>
-                      )}
-
-                      {metaSaveError && (
-                        <div style={{ fontSize: '11px', color: '#ef4444', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>error</span>
-                          <span>{metaSaveError}</span>
-                        </div>
-                      )}
-
-                      <button
-                        type="button"
-                        className="btn-fetch-stream"
-                        style={{ alignSelf: 'flex-start', marginTop: '2px' }}
-                        onClick={handleSaveCreatorMetadata}
-                        disabled={metaSaving}
-                      >
-                        {metaSaving ? 'Saving...' : '💾 Save Creator Metadata'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Phase 4: Integrated Timeline Trimmer */}
-                  <TimelineTrimmer
-                    key={previewModalClip.candidate_id}
-                    clip={previewModalClip}
-                    sourceDuration={jobStatus?.metadata?.duration_seconds || 60}
-                    videoRef={previewVideoRef}
-                    segments={transcriptData?.segments || []}
-                    onSaveTrim={handleSaveTrim}
-                    isRendering={trimRenderLoading}
-                    renderError={trimRenderError}
-                    renderSuccess={trimRenderSuccess}
-                  />
-                </div>
-
-                <footer className="modal-footer-tactile">
-                  <div className="encoder-status-row">
-                    <span className="material-symbols-outlined">memory</span>
-                    <span>H.264 Local Render Ready</span>
-                  </div>
-
-                  <div className="modal-action-btns">
-                    <button
-                      type="button"
-                      className="btn-modal-cancel"
-                      onClick={handleRequestClosePreview}
-                    >
-                      Close
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-modal-editor"
-                      onClick={() => handleOpenInEditor(previewModalClip)}
-                      disabled={openingInEditor}
-                      title="Open in Multitrack Video Editor"
-                    >
-                      <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>movie_edit</span>
-                      <span>{openingInEditor ? 'Opening...' : 'Open in Editor'}</span>
-                    </button>
-
-                    <a
-                      href={getClipDownloadUrl(
-                        activeJobId,
-                        previewModalClip.candidate_id,
-                        modalRatio,
-                        selectedCaptionStyle.toLowerCase()
-                      )}
-                      download={`${activeJobId}_${previewModalClip.candidate_id}.mp4`}
-                      className="btn-modal-download"
-                      title="Download rendered MP4 video"
-                    >
-                      <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>file_download</span>
-                      <span>Download MP4</span>
-                    </a>
-                  </div>
-                </footer>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Feature 3: Job Cancellation Confirmation Modal */}
-      {showCancelConfirmModal && (
-        <div className="modal-overlay-custom" role="dialog" aria-modal="true">
-          <div className="modal-card-custom">
-            <h3 className="modal-card-title">
-              <span className="material-symbols-outlined" style={{ color: 'var(--color-error)' }}>warning</span>
-              <span>Cancel Video Processing?</span>
-            </h3>
-            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              Are you sure you want to cancel the active video job?
-              Any background FFmpeg or transcription processes will be stopped immediately. Source media files will be safely preserved.
-            </p>
-            <div className="modal-btn-row">
-              <button
-                type="button"
-                className="btn-file-subtle"
-                onClick={() => setShowCancelConfirmModal(false)}
-              >
-                Continue Processing
-              </button>
-              <button
-                type="button"
-                className="btn-cancel-job"
-                onClick={handleConfirmCancel}
-              >
-                Yes, Cancel Job
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Phase 5: Re-select Highlights Modal */}
+      {/* Reselect Highlights Modal */}
       {showReselectModal && (
         <div className="modal-overlay-custom" role="dialog" aria-modal="true">
           <div className="modal-card-custom" style={{ maxWidth: '440px' }}>
             <h3 className="modal-card-title">
-              <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>auto_awesome</span>
-              <span>Re-select AI Highlights</span>
+              <span className="material-symbols-outlined" style={{ color: 'var(--accent-primary)' }}>auto_fix_high</span>
+              <span>Re-select Candidate Highlights</span>
             </h3>
-            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5, marginBottom: '14px' }}>
-              Re-run candidate quality scoring and context-aware selection without re-transcribing the video.
+            <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '12px' }}>
+              Re-run viral scoring with updated target candidate count without re-transcribing.
             </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '16px' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px' }}>
-                  Target Clip Count (1–12):
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={12}
-                  value={reselectCount}
-                  onChange={(e) => setReselectCount(Math.max(1, Math.min(12, parseInt(e.target.value, 10) || 1)))}
-                  style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
-                />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px' }}>
-                  Prompt / Instructions (optional):
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. key takeaways, humor, technical explanations"
-                  value={promptInstruction}
-                  onChange={(e) => setPromptInstruction(e.target.value)}
-                  style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }}
-                />
-              </div>
+            <div className="modal-field-group">
+              <label>Target Clip Count (1-20):</label>
+              <input
+                type="number"
+                min="1"
+                max="20"
+                value={reselectCount}
+                onChange={(e) => setReselectCount(Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 1)))}
+                className="input-custom-field"
+              />
             </div>
             {reselectError && (
               <div className="trimmer-error-box" style={{ marginBottom: '12px' }}>
@@ -4639,6 +2823,50 @@ function App() {
           <span>{explorerToast}</span>
         </div>
       )}
+      {/* Aurora Glass Global Command Palette (Ctrl+K) */}
+      <CommandPalette
+        isOpen={showCommandPalette}
+        onClose={() => setShowCommandPalette(false)}
+        onNavigate={(tab) => {
+          setActiveTab(tab);
+          if (tab === 'export' || tab === 'settings') {
+            loadStorageStats();
+          }
+        }}
+        projects={projects}
+        onSelectProject={(proj) => {
+          selectProject(proj);
+          setActiveTab('projects');
+        }}
+        onNewProject={() => setShowNewProjectModal(true)}
+        onImportMedia={() => setActiveTab('create')}
+        onOpenStorageCleanup={() => setShowCleanupConfirmModal(true)}
+        onOpenCUDASetup={() => setShowCUDASetupModal(true)}
+      />
+
+      {/* Aurora Glass First-Launch Onboarding Modal */}
+      <SplashOnboardingModal
+        isOpen={showOnboarding}
+        onClose={() => {
+          setShowOnboarding(false);
+          try {
+            localStorage.setItem('ezy_aurora_onboarded', 'true');
+          } catch (e) {
+            console.warn(e);
+          }
+        }}
+        hardwareInfo={hardwareInfo}
+        systemCapabilities={systemCapabilities}
+        onOpenCreate={() => {
+          setShowOnboarding(false);
+          try {
+            localStorage.setItem('ezy_aurora_onboarded', 'true');
+          } catch (e) {
+            console.warn(e);
+          }
+          setActiveTab('create');
+        }}
+      />
     </div>
   );
 }
